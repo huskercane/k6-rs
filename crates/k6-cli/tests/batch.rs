@@ -105,6 +105,10 @@ async fn handle(
 
 /// Run a script with URL prefixes `a` and `b` for two hosts on one server.
 async fn observe(expect: Expect) -> Observed {
+    observe_with("hyper", expect).await
+}
+
+async fn observe_with(client: &str, expect: Expect) -> Observed {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let dir = tempfile::tempdir().unwrap();
@@ -121,7 +125,7 @@ export default function() {{ {} }}",
     )
     .unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_k6-rs"));
-    cmd.env("K6RS_HTTP_CLIENT", "hyper")
+    cmd.env("K6RS_HTTP_CLIENT", client)
         .env("NO_PROXY", "*")
         .args(["run", "--no-summary"])
         .arg(&script)
@@ -211,6 +215,23 @@ async fn batch_per_host_limits_one_host() {
     .await;
     assert_eq!(seen.peak, 3);
     assert_eq!(seen.arrivals.len(), 8);
+}
+
+/// Reqwest accepts URLs that `hyper::Uri` rejects, such as a path with a space.
+/// They still count toward their host's limit.
+#[tokio::test]
+async fn batch_per_host_covers_urls_that_only_reqwest_accepts() {
+    let seen = observe_with(
+        "reqwest",
+        Expect {
+            options: "vus: 1, iterations: 1, batch: 2, batchPerHost: 1",
+            body: "http.batch([a + 'a', a + 'b c']);",
+            release_at: Some(1),
+        },
+    )
+    .await;
+    assert_eq!(seen.peak, 1);
+    assert_eq!(seen.arrivals, ["/a", "/b%20c"]);
 }
 
 #[tokio::test]

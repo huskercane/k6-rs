@@ -459,24 +459,34 @@ impl QuickJsVu {
 
     fn resolve_hook_result<'js>(
         &self,
+        hook: &str,
         value: rquickjs::Value<'js>,
     ) -> Result<rquickjs::Value<'js>> {
         let Some(promise) = value.as_promise() else {
             return Ok(value);
         };
-        loop {
-            match promise.finish::<rquickjs::Value<'js>>() {
-                Ok(value) => return Ok(value),
-                Err(rquickjs::Error::WouldBlock) if self.hook_cancel.is_some() => {
-                    anyhow::ensure!(
-                        !self.hook_cancel.as_ref().unwrap().is_cancelled(),
-                        "lifecycle execution interrupted"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(error) => return Err(anyhow::anyhow!("lifecycle promise error: {error}")),
+        let ctx = promise.ctx();
+        while promise.state() == rquickjs::promise::PromiseState::Pending {
+            if let Some(cancel) = &self.hook_cancel {
+                anyhow::ensure!(!cancel.is_cancelled(), "lifecycle execution interrupted");
+            }
+            // drain_jobs stops at the first throwing microtask. That job may
+            // be unrelated to the hook, so resume draining while it is pending.
+            if ctx.drain_jobs().is_ok()
+                && promise.state() == rquickjs::promise::PromiseState::Pending
+            {
+                anyhow::ensure!(
+                    self.hook_cancel.is_some(),
+                    "{hook}() promise is still pending with no jobs left"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
+        promise
+            .result()
+            .expect("settled hook promise")
+            .catch(ctx)
+            .map_err(|error| anyhow::anyhow!("{hook}() error: {error}"))
     }
 
     /// Execute setup() and return the JSON-serialized result.
@@ -494,7 +504,7 @@ impl QuickJsVu {
                 .catch(&ctx)
                 .map_err(|e| anyhow::anyhow!("setup() error: {e:?}"))?;
 
-            let result = self.resolve_hook_result(result)?;
+            let result = self.resolve_hook_result("setup", result)?;
             // Explicit JSON null is distinct from an undefined setup result.
             if result.is_undefined() {
                 Ok(None)
@@ -549,7 +559,7 @@ impl QuickJsVu {
                 .call::<_, rquickjs::Value>((data,))
                 .catch(&ctx)
                 .map_err(|e| anyhow::anyhow!("teardown() error: {e:?}"))?;
-            self.resolve_hook_result(result)?;
+            self.resolve_hook_result("teardown", result)?;
 
             Ok(())
         })?;
@@ -724,10 +734,13 @@ pub fn prepare_script_with_dir(source: &str, script_dir: Option<&Path>) -> Strin
             output.push_str("globalThis.__k6_options");
             output.push_str(rest);
             output.push('\n');
-        } else if trimmed.starts_with("export function") {
-            // export function foo() { ... } → globalThis.foo = function foo() { ... }
+        } else if trimmed.starts_with("export function")
+            || trimmed.starts_with("export async function")
+        {
             let rest = trimmed.strip_prefix("export ").unwrap();
             if let Some(name) = rest
+                .strip_prefix("async ")
+                .unwrap_or(rest)
                 .strip_prefix("function ")
                 .and_then(|s| s.split('(').next())
             {
@@ -806,7 +819,8 @@ mod tests {
     fn lifecycle_hooks_await_promises_and_preserve_explicit_null() {
         let mut vu = QuickJsVu::new(0, "function setup() { return Promise.resolve(null); } function teardown(data) { if (data !== null) throw Error('lost null'); return Promise.reject(Error('rejected teardown')); }", &[]).unwrap();
         assert_eq!(vu.run_setup().unwrap().as_deref(), Some("null"));
-        assert!(vu.run_teardown().is_err());
+        let error = vu.run_teardown().unwrap_err().to_string();
+        assert!(error.contains("rejected teardown"), "{error}");
         let mut vu = QuickJsVu::new(
             0,
             "function setup() { return Promise.resolve({token:42}); }",
@@ -814,6 +828,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(vu.run_setup().unwrap().as_deref(), Some(r#"{"token":42}"#));
+    }
+
+    #[test]
+    fn setup_reports_its_own_rejection_after_an_unrelated_error() {
+        let mut vu = QuickJsVu::new(
+            0,
+            r#"
+            async function setup() {
+                queueMicrotask(() => { throw Error("other job"); });
+                await Promise.resolve();
+                throw Error("actual setup failure");
+            }
+        "#,
+            &[],
+        )
+        .unwrap();
+        let error = vu.run_setup().unwrap_err().to_string();
+        assert!(error.contains("actual setup failure"), "{error}");
+        assert!(!error.contains("other job"));
     }
 
     #[test]

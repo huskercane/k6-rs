@@ -109,3 +109,32 @@ export function teardown() { console.log('TEARDOWN'); }
     assert_eq!(summary["metrics"]["vus"]["values"]["value"], 0.0);
     assert!(String::from_utf8_lossy(&output.stderr).contains("threshold abort"));
 }
+
+#[test]
+fn async_hooks_settle_despite_unrelated_throwing_microtasks() {
+    let (output, log, _) = run(r#"
+export const options = { vus: 1, iterations: 1 };
+function unrelated() { throw new Error('unrelated'); }
+export async function setup() {
+    queueMicrotask(unrelated);
+    queueMicrotask(unrelated);
+    await Promise.resolve();
+    return { ok: true };
+}
+export default function(data) { if (data.ok) console.log('SETUP_OK'); }
+export async function teardown(data) {
+    queueMicrotask(unrelated);
+    await Promise.resolve();
+    if (data.ok) console.log('TEARDOWN_OK');
+}
+"#);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        log.contains("SETUP_OK") && log.contains("TEARDOWN_OK"),
+        "{log}"
+    );
+}

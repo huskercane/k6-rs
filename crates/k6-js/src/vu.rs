@@ -4,11 +4,13 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use rquickjs::{CatchResultExt, Context as JsContext, Function};
+use tokio_util::sync::CancellationToken;
 
 use k6_core::backpressure::Backpressure;
 use k6_core::metrics::BuiltinMetrics;
 use k6_core::traits::HttpClient;
 
+use crate::host_block::{HostBlock, Interrupt};
 use crate::init_guard::InitGuard;
 use crate::runtime;
 use crate::vu_sched::BatchLimits;
@@ -19,7 +21,8 @@ use crate::vu_sched::BatchLimits;
 /// The script is compiled once and the default function is called
 /// repeatedly for each iteration.
 pub struct QuickJsVu {
-    hook_cancel: Option<tokio_util::sync::CancellationToken>,
+    /// Stops the script when cancelled.
+    interrupt: Interrupt,
     ctx: JsContext,
     vu_id: u32,
     iteration: u32,
@@ -80,7 +83,7 @@ impl QuickJsVu {
         runtime::drain_pending_jobs(&ctx);
 
         Ok(Self {
-            hook_cancel: None,
+            interrupt: Interrupt::default(),
             ctx,
             vu_id,
             iteration: 0,
@@ -169,7 +172,7 @@ impl QuickJsVu {
         console_output: Option<k6_core::console::ConsoleSink>,
         batch_limits: BatchLimits,
     ) -> Result<Self> {
-        Self::new_full_with_control(
+        Self::new_full_with_interrupt(
             vu_id,
             script,
             env,
@@ -184,7 +187,10 @@ impl QuickJsVu {
         )
     }
 
-    pub fn new_full_with_control<C: HttpClient + 'static>(
+    /// As [`Self::new_full_with_console`], but cancelling `interrupt` stops the script,
+    /// whether it is running JavaScript or blocked in a k6 API. `client` must observe
+    /// the same token.
+    pub fn new_full_with_interrupt<C: HttpClient + 'static>(
         vu_id: u32,
         script: &str,
         env: &[(String, String)],
@@ -195,7 +201,7 @@ impl QuickJsVu {
         script_dir: Option<PathBuf>,
         console_output: Option<k6_core::console::ConsoleSink>,
         batch_limits: BatchLimits,
-        control: Option<tokio_util::sync::CancellationToken>,
+        interrupt: Option<CancellationToken>,
     ) -> Result<Self> {
         let (vu, guard) = Self::initialize(
             vu_id,
@@ -208,7 +214,7 @@ impl QuickJsVu {
             script_dir,
             console_output,
             batch_limits,
-            control,
+            interrupt,
         )?;
         guard.lift(&vu.ctx)?;
         // Init is done, so disable open() too.
@@ -261,13 +267,13 @@ impl QuickJsVu {
         script_dir: Option<PathBuf>,
         console_output: Option<k6_core::console::ConsoleSink>,
         batch_limits: BatchLimits,
-        control: Option<tokio_util::sync::CancellationToken>,
+        interrupt: Option<CancellationToken>,
     ) -> Result<(Self, InitGuard)> {
-        let hook_cancel = control.clone();
         let rt = runtime::create_runtime()?;
-        if let Some(control) = control.clone() {
-            rt.set_interrupt_handler(Some(Box::new(move || control.is_cancelled())));
-        }
+        let interrupt = Interrupt::new(interrupt.unwrap_or_default());
+        let handler = interrupt.clone();
+        rt.set_interrupt_handler(Some(Box::new(move || handler.stop_script())));
+        let block = HostBlock::new(handle.clone(), interrupt.clone());
         let ctx = runtime::create_context(&rt)?;
 
         ctx.with(|ctx| {
@@ -308,7 +314,7 @@ impl QuickJsVu {
             // Register all k6 API shims
             crate::api::http::register_with_metrics(
                 &ctx,
-                handle.clone(),
+                block.clone(),
                 client,
                 backpressure,
                 metrics.clone(),
@@ -316,22 +322,14 @@ impl QuickJsVu {
             )?;
             crate::api::check::register_with_metrics(&ctx, metrics.clone())?;
             crate::api::check::register_group_with_metrics(&ctx, metrics.clone())?;
-            if let Some(control) = control {
-                let sleep_handle = handle.clone();
-                ctx.globals().set("sleep", Function::new(ctx.clone(), move |seconds: f64| {
-                    sleep_handle.block_on(async {tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs_f64(seconds.max(0.0))) => {},
-                        _ = control.cancelled() => {},
-                    }});
-                })?)?;
-            } else {crate::api::sleep::register(&ctx, handle.clone())?;}
-            crate::api::timers::register(&ctx)?;
+            crate::api::sleep::register(&ctx, block.clone())?;
+            crate::api::timers::register(&ctx, block.clone())?;
 
             // Register WebSocket support (k6/ws)
-            crate::api::ws::register(&ctx, handle.clone(), metrics.clone())?;
+            crate::api::ws::register(&ctx, handle, block.clone(), metrics.clone())?;
 
             // Register gRPC support (k6/net/grpc)
-            crate::api::grpc::register(&ctx, handle, metrics.clone())?;
+            crate::api::grpc::register(&ctx, block, metrics.clone())?;
 
             // Register custom metrics constructors (Trend, Counter, Rate, Gauge)
             if let Some(ref m) = metrics {
@@ -345,7 +343,7 @@ impl QuickJsVu {
         guard.settle(&ctx, evaluated)?;
 
         let vu = Self {
-            hook_cancel,
+            interrupt,
             ctx,
             vu_id,
             iteration: 0,
@@ -555,19 +553,17 @@ impl QuickJsVu {
         };
         let ctx = promise.ctx();
         while promise.state() == rquickjs::promise::PromiseState::Pending {
-            if let Some(cancel) = &self.hook_cancel {
-                anyhow::ensure!(!cancel.is_cancelled(), "lifecycle execution interrupted");
-            }
+            anyhow::ensure!(
+                !self.interrupt.is_requested(),
+                "{hook}() execution interrupted"
+            );
             // drain_jobs stops at the first throwing microtask. That job may
             // be unrelated to the hook, so resume draining while it is pending.
+            // Every k6 API blocks in a hook, so only a job can settle the promise.
             if ctx.drain_jobs().is_ok()
                 && promise.state() == rquickjs::promise::PromiseState::Pending
             {
-                anyhow::ensure!(
-                    self.hook_cancel.is_some(),
-                    "{hook}() promise is still pending with no jobs left"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                anyhow::bail!("{hook}() promise is still pending with no jobs left");
             }
         }
         promise
@@ -575,6 +571,17 @@ impl QuickJsVu {
             .expect("settled hook promise")
             .catch(ctx)
             .map_err(|error| anyhow::anyhow!("{hook}() error: {error}"))
+    }
+
+    /// Run the promise jobs the hook left behind. They are part of it: fails if they,
+    /// or jobs that ran before the hook's own promise settled, were interrupted.
+    fn finish_hook(&self, hook: &str) -> Result<()> {
+        runtime::drain_pending_jobs(&self.ctx);
+        anyhow::ensure!(
+            !self.interrupt.stopped_script(),
+            "{hook}() execution interrupted"
+        );
+        Ok(())
     }
 
     /// Execute setup() and return the JSON-serialized result.
@@ -606,7 +613,7 @@ impl QuickJsVu {
             }
         })?;
 
-        runtime::drain_pending_jobs(&self.ctx);
+        self.finish_hook("setup")?;
 
         // Store setup data as global for this VU
         if let Some(ref json) = result {
@@ -652,8 +659,7 @@ impl QuickJsVu {
             Ok(())
         })?;
 
-        runtime::drain_pending_jobs(&self.ctx);
-        Ok(())
+        self.finish_hook("teardown")
     }
 }
 

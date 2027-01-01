@@ -1,5 +1,5 @@
-//! REST lifecycle calls use isolated QuickJS contexts on blocking workers.
-//! No context crosses threads, and calls are serialized by the control surface.
+//! Runs setup() and teardown(), in isolated QuickJS contexts on blocking workers.
+//! No context crosses threads.
 use crate::{
     coroutine_vu::VuSpec,
     vu::{QuickJsVu, prepare_script_with_dir},
@@ -10,8 +10,32 @@ use k6_core::{
     metrics::BuiltinMetrics,
     traits::HttpClient,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
+
+/// How long an interrupted hook may take to stop. JavaScript and every k6 API stop
+/// at once. This bounds the exit if native code does not.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// The hook ran for longer than its `setupTimeout` or `teardownTimeout`.
+#[derive(Debug)]
+pub struct HookTimeout {
+    hook: &'static str,
+    limit: Duration,
+}
+impl std::fmt::Display for HookTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { hook, limit } = self;
+        write!(
+            f,
+            "{hook}() execution timed out after {limit:?} (the {hook}Timeout option sets the limit)"
+        )
+    }
+}
+impl std::error::Error for HookTimeout {}
 
 pub struct JsLifecycle<C> {
     pub setup_timeout: Duration,
@@ -21,26 +45,32 @@ pub struct JsLifecycle<C> {
     pub metrics: BuiltinMetrics,
 }
 impl<C: HttpClient + 'static> Lifecycle for JsLifecycle<C> {
+    /// Cancelling `cancel` stops the hook. Fails with [`HookTimeout`] if it takes
+    /// too long. As in k6, the limit includes the script's init code, but only
+    /// applies if the script defines the hook.
     fn invoke(&self, setup: bool, data: Option<String>, cancel: CancellationToken) -> HookFuture {
         let spec = self.spec.clone();
         let client = self.client.clone();
         let metrics = self.metrics.clone();
         let handle = tokio::runtime::Handle::current();
-        let timeout = if setup {
-            self.setup_timeout
+        let (hook, limit) = if setup {
+            ("setup", self.setup_timeout)
         } else {
-            self.teardown_timeout
+            ("teardown", self.teardown_timeout)
         };
         Box::pin(async move {
-            let interrupted = cancel.clone();
+            let interrupt = cancel.clone();
             let _cancel_on_drop = cancel.clone().drop_guard();
             let client = Arc::new(CancelClient {
                 client,
                 cancel: cancel.clone(),
             });
+            let started = Instant::now();
+            let timer = tokio::time::sleep(limit);
+            let (defined, is_defined) = tokio::sync::oneshot::channel();
             let mut task = tokio::task::spawn_blocking(move || {
                 let script = prepare_script_with_dir(&spec.script, spec.script_dir.as_deref());
-                let mut vu = QuickJsVu::new_full_with_control(
+                let mut vu = QuickJsVu::new_full_with_interrupt(
                     0,
                     &script,
                     &spec.env,
@@ -53,6 +83,19 @@ impl<C: HttpClient + 'static> Lifecycle for JsLifecycle<C> {
                     spec.batch_limits,
                     Some(cancel),
                 )?;
+                let has_hook = if setup {
+                    vu.has_setup()
+                } else {
+                    vu.has_teardown()
+                };
+                if !has_hook {
+                    return Ok(None);
+                }
+                if started.elapsed() >= limit {
+                    return Err(HookTimeout { hook, limit }.into());
+                }
+                let _ = defined.send(());
+                eprintln!("  running {hook}()...");
                 if setup {
                     vu.run_setup()
                 } else {
@@ -63,14 +106,25 @@ impl<C: HttpClient + 'static> Lifecycle for JsLifecycle<C> {
                     Ok(None)
                 }
             });
-            tokio::select! {
-                result = &mut task => result?,
-                _ = tokio::time::sleep(timeout) => {
-                    interrupted.cancel();
-                    let _ = task.await;
-                    anyhow::bail!("{}() execution timed out after {:?}",if setup {"setup"} else {"teardown"},timeout)
+            let limit_reached = async {
+                timer.await;
+                if is_defined.await.is_err() {
+                    // No hook to stop. The task ends by itself.
+                    std::future::pending::<()>().await;
                 }
+            };
+            let timed_out = tokio::select! {
+                result = &mut task => return result?,
+                _ = limit_reached => true,
+                _ = interrupt.cancelled() => false,
+            };
+            interrupt.cancel();
+            let stopped = tokio::time::timeout(STOP_GRACE, task).await;
+            if timed_out {
+                return Err(HookTimeout { hook, limit }.into());
             }
+            // The hook may have finished just before it was interrupted.
+            stopped.map_err(|_| anyhow::anyhow!("{hook}() did not stop when interrupted"))??
         })
     }
 }

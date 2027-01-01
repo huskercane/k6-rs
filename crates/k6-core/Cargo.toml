@@ -2,6 +2,13 @@
 name = "k6-core"
 version.workspace = true
 edition.workspace = true
+description = "Load test configuration, scheduling, metrics and output for k6-rs"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 tokio = { workspace = true }

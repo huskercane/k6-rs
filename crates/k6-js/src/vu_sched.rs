@@ -292,16 +292,21 @@ pub(crate) async fn run_op<C: HttpClient + 'static>(
 }
 
 /// Key for `batchPerHost`: the URL authority as written, without credentials.
-/// Like upstream, this keeps the port and does not normalize case. Invalid URLs
-/// fail in the client without reaching a host, so any key will do for them.
+/// Like upstream, this keeps the port and does not normalize case.
+///
+/// Only the authority is examined. The HTTP clients disagree about which paths
+/// are valid, and a URL that either one accepts must count toward its host. The
+/// lenient handling of whitespace and slashes follows the WHATWG URL parser.
 fn batch_host(url: &str) -> String {
-    url.parse::<hyper::Uri>()
-        .ok()
-        .and_then(|uri| {
-            let authority = uri.authority()?.as_str();
-            Some(authority.rsplit('@').next()?.to_owned())
-        })
-        .unwrap_or_default()
+    let url = url.trim_start_matches(|c: char| c <= ' ');
+    let Some((_scheme, rest)) = url.split_once(':') else {
+        return String::new();
+    };
+    let rest = rest.trim_start_matches(['/', '\\', '\t', '\n', '\r']);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    host.trim_end_matches(|c: char| c <= ' ')
+        .replace(['\t', '\n', '\r'], "")
 }
 
 /// Run one `http.batch` call, yielding `(input index, result)` on completion.
@@ -324,26 +329,24 @@ fn run_batch<C: HttpClient + 'static>(
     // A limit that covers the whole batch cannot bind, so skip the bookkeeping.
     let limit_hosts = (1..requests.len()).contains(&limits.per_host);
     let mut hosts: HashMap<String, Arc<Semaphore>> = HashMap::new();
-    let sends: Vec<_> = requests
-        .into_iter()
-        .enumerate()
-        .map(|(i, req)| {
-            let host = limit_hosts.then(|| {
-                hosts
-                    .entry(batch_host(&req.url))
-                    .or_insert_with(|| Arc::new(Semaphore::new(limits.per_host)))
-                    .clone()
-            });
-            let client = Arc::clone(client);
-            async move {
-                let _slot = match &host {
-                    Some(host) => Some(host.acquire().await.expect("semaphore never closes")),
-                    None => None,
-                };
-                (i, client.send(req).await)
-            }
-        })
-        .collect();
+    let client = Arc::clone(client);
+    // Lazy, so only requests holding one of the `total` slots have a future.
+    let sends = requests.into_iter().enumerate().map(move |(i, req)| {
+        let host = limit_hosts.then(|| {
+            hosts
+                .entry(batch_host(&req.url))
+                .or_insert_with(|| Arc::new(Semaphore::new(limits.per_host)))
+                .clone()
+        });
+        let client = Arc::clone(&client);
+        async move {
+            let _slot = match &host {
+                Some(host) => Some(host.acquire().await.expect("semaphore never closes")),
+                None => None,
+            };
+            (i, client.send(req).await)
+        }
+    });
     stream::iter(sends).buffer_unordered(limits.total.max(1))
 }
 
@@ -801,6 +804,22 @@ mod tests {
         }
     }
 
+    /// Every request future holds a client handle, so the handle count shows how
+    /// many exist. A large batch must not build them all up front.
+    #[tokio::test]
+    async fn request_futures_are_built_only_when_a_slot_is_free() {
+        let client = Arc::new(Manual::default());
+        let urls = vec!["http://a/"; 1000];
+        let limits = BatchLimits {
+            total: 2,
+            per_host: 1,
+        };
+        let mut batch = std::pin::pin!(run_batch(requests(&urls), limits, &client));
+        assert!(futures_util::poll!(batch.next()).is_pending());
+        // This test, the stream itself and the two occupied slots.
+        assert!(Arc::strong_count(&client) <= 4);
+    }
+
     #[test]
     fn batch_hosts_are_authorities_without_credentials() {
         for (url, host) in [
@@ -809,6 +828,12 @@ mod tests {
             ("http://user:pass@a.test:80/", "a.test:80"),
             ("http://A.test/", "A.test"),
             ("http://[::1]:80/", "[::1]:80"),
+            ("http://a.test:80/b c", "a.test:80"),
+            ("http://a.test?q=x@b.test", "a.test"),
+            ("http://a.test#x@b.test", "a.test"),
+            // Forms the WHATWG parser behind reqwest also accepts.
+            (" http://a.test\\x", "a.test"),
+            ("http:/a.\ttest/", "a.test"),
             ("not a url", ""),
         ] {
             assert_eq!(batch_host(url), host, "{url}");

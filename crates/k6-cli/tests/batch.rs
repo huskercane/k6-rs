@@ -106,12 +106,18 @@ async fn handle(
 
 /// Run `expect.body` as the default function.
 async fn observe(expect: Expect) -> Observed {
+    observe_with("hyper", expect).await
+}
+
+async fn observe_with(client: &str, expect: Expect) -> Observed {
     let code = format!("export default function() {{ {} }}", expect.body);
-    observe_script(expect.options, &code, &["--no-summary"], expect.release_at).await
+    let args = &["--no-summary"];
+    observe_script(client, expect.options, &code, args, expect.release_at).await
 }
 
 /// Run a script with URL prefixes `a` and `b` for two hosts on one server.
 async fn observe_script(
+    client: &str,
     options: &str,
     code: &str,
     args: &[&str],
@@ -133,7 +139,7 @@ export const options = {{ hosts: {{'a.test': '127.0.0.1', 'b.test': '127.0.0.1'}
     )
     .unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_k6-rs"));
-    cmd.env("K6RS_HTTP_CLIENT", "hyper")
+    cmd.env("K6RS_HTTP_CLIENT", client)
         .env("NO_PROXY", "*")
         .arg("run")
         .args(args)
@@ -227,6 +233,23 @@ async fn batch_per_host_limits_one_host() {
     assert_eq!(seen.arrivals.len(), 8);
 }
 
+/// Reqwest accepts URLs that `hyper::Uri` rejects, such as a path with a space.
+/// They still count toward their host's limit.
+#[tokio::test]
+async fn batch_per_host_covers_urls_that_only_reqwest_accepts() {
+    let seen = observe_with(
+        "reqwest",
+        Expect {
+            options: "vus: 1, iterations: 1, batch: 2, batchPerHost: 1",
+            body: "http.batch([a + 'a', a + 'b c']);",
+            release_at: Some(1),
+        },
+    )
+    .await;
+    assert_eq!(seen.peak, 1);
+    assert_eq!(seen.arrivals, ["/a", "/b%20c"]);
+}
+
 #[tokio::test]
 async fn batch_limits_the_total_across_hosts() {
     let seen = observe(Expect {
@@ -304,6 +327,7 @@ async fn hooks_send_requests_and_follow_the_batch_limits() {
         ] {
             let case = format!("{hook} {args:?} {options}");
             let seen = observe_script(
+                "hyper",
                 &format!("vus: 1, iterations: 1, {options}"),
                 &format!(
                     "export default function() {{}}
@@ -332,6 +356,7 @@ async fn async_handle_summary_prints_its_result_without_adding_samples() {
     let dir = tempfile::tempdir().unwrap();
     let samples = dir.path().join("samples.json");
     let seen = observe_script(
+        "hyper",
         "vus: 1, iterations: 1",
         "export function setup() { http.get(a + 'setup'); }
          export default function() { http.get(a + 'vu'); }

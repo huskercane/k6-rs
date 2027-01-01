@@ -2,6 +2,13 @@
 name = "k6-rs"
 version.workspace = true
 edition.workspace = true
+description = "Rust load testing CLI for JavaScript scripts with partial Grafana k6 compatibility"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "development-tools::testing"]
 
 [[bin]]
 name = "k6-rs"

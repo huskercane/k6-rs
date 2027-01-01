@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rust load testing benchmarks · k6-rs vs Grafana k6 | k6-rs</title>
+  <meta name="description" content="Inspect peak RSS, successful requests and failures from a reproducible loopback comparison of k6-rs and Grafana k6. Includes raw data, scripts and limitations.">
+  <link rel="canonical" href="https://huskercane.github.io/k6-rs/benchmarks/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://huskercane.github.io/k6-rs/benchmarks/">
+  <meta property="og:title" content="Rust load testing benchmarks · k6-rs vs Grafana k6 | k6-rs">
+  <meta property="og:description" content="Inspect peak RSS, successful requests and failures from a reproducible loopback comparison of k6-rs and Grafana k6. Includes raw data, scripts and limitations.">
+  <meta name="theme-color" content="#f7f8f3">
+  <link rel="icon" href="../mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../style.css">
+  <script src="../copy.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="wrap">
+      <a class="brand" href="../" aria-label="k6-rs home"><img src="../mark.svg" width="32" height="32" alt="">k6-rs</a>
+      <nav aria-label="Documentation">
+        <a href="../getting-started/">Get started</a>
+        <a href="../compatibility/">Compatibility</a>
+        <a href="../comparison/">Compare</a>
+        <a href="../benchmarks/" aria-current="page">Benchmarks</a>
+        <a href="../soak-testing/">Soak testing</a>
+        <a href="../blog/">Field notes</a>
+      </nav>
+      <a class="github" href="https://github.com/huskercane/k6-rs">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+  <main id="main" class="guide">
+    <div class="intro">
+      <p class="eyebrow">Engineering baseline · 1 January 2027</p>
+      <h1>k6-rs vs Grafana k6 benchmarks</h1>
+      <p class="lead">The Rust engine used less memory for a small HTTP request and more for a sleep-only test. Failed requests complicate any speed comparison.</p>
+    </div>
+    <div class="layout">
+      <aside class="toc" aria-label="On this page">
+        <p class="eyebrow">On this page</p>
+        <a href="#setup">What we measured</a>
+        <a href="#traffic">Successful requests</a>
+        <a href="#arrivals">Check the server count</a>
+        <a href="#reproduce">Run the probes</a>
+        <a class="report-link" href="https://github.com/huskercane/k6-rs/issues/new/choose">Report a difference ↗</a>
+      </aside>
+      <article class="prose">
+        <h2 id="setup">What we measured</h2>
+        <p>These are historical results from <a href="https://github.com/huskercane/k6-rs/commit/b5186ed49725e2ae84b3926a84483f1533a50778">k6-rs b5186ed</a>, built with Rust 1.99.1, and Grafana k6 v2.4.0 on macOS arm64. The generator and HTTP server ran on the same machine.</p>
+        <p>Each HTTP test ran a small HTTP/1.1 GET over loopback for four seconds. Each sleep-only virtual user (VU) slept ten times for 100 ms each. Both engines finished all 5,120 sleep iterations per trial.</p>
+        <figure class="chart">
+          <h3>Peak memory by workload</h3>
+          <h4>128 VUs · HTTP GETs</h4>
+          <div class="series">k6-rs<i style="--size:35.41%"></i><span>72.3 MiB</span></div>
+          <div class="series">Grafana k6<i style="--size:100%"></i><span>204.2 MiB</span></div>
+          <h4>512 VUs · Sleep only</h4>
+          <div class="series">k6-rs<i style="--size:92.70%"></i><span>189.3 MiB</span></div>
+          <div class="series">Grafana k6<i style="--size:48.43%"></i><span>98.9 MiB</span></div>
+          <figcaption>Median peak RSS across three trials per workload. Both charts use the same scale. macOS arm64, January 2027.</figcaption>
+        </figure>
+        <p>Peak resident set size (RSS) measures the most physical memory the generator process used. The measurement includes startup and summary generation. The sleep trial captures initialization and a short run. To investigate memory growth over time, use a <a href="../soak-testing/">soak test</a>.</p>
+        <h2 id="traffic">Successful requests</h2>
+        <table>
+<caption>Median successful requests per second over three trials. The final column sums k6-rs failures across those trials.</caption>
+<thead><tr><th scope="col">VUs</th><th scope="col">Grafana k6</th><th scope="col">k6-rs</th><th scope="col">k6-rs failures</th></tr></thead>
+<tbody>
+<tr><th scope="row">1</th><td>18,286</td><td>17,976</td><td>0</td></tr>
+<tr><th scope="row">32</th><td>84,642</td><td>87,161</td><td>231</td></tr>
+<tr><th scope="row">128</th><td>79,426</td><td>89,705</td><td>63</td></tr>
+</tbody></table>
+        <p>Grafana k6 recorded zero failures across these HTTP trials. Differences in connection reuse, tags and errors mean these values cannot establish a speed advantage for either engine.</p>
+        <p>To verify the rates in the <a href="https://github.com/huskercane/k6-rs/blob/main/docs/benchmarks/2027-01-01/throughput.csv">throughput CSV</a>, multiply <code>req_per_wall_s</code> by <code>1 - failed_rate</code> for each row. Then take the median for each engine and VU count. Wall time includes startup and summary generation.</p>
+        <h2 id="arrivals">Check the server count</h2>
+        <p>In a separate 16-VU workload, k6-rs recorded 28 failures in 2,400 attempts. The server observed 2,395 requests. An error at the client can occur after the server receives a request.</p>
+        <p>See the <a href="https://github.com/huskercane/k6-rs/blob/main/docs/benchmarks/2027-01-01/fixtures.csv">server observations</a> and the <a href="../blog/">investigation into connection reuse</a>. For writes with side effects, count duplicates and missing requests independently.</p>
+        <h2 id="reproduce">Run the probes</h2>
+        <p>Use a clean checkout of <a href="https://github.com/huskercane/k6-rs">the repository</a> with rustup, Python 3.9+, Node.js 20+ and Grafana k6 on your PATH. Start at the repository root without local <code>.env</code> files, custom k6 settings or proxy overrides. Free loopback ports 18877 and 18878 first.</p>
+        <pre><code>cargo build --locked --release --workspace
+export K6_NO_USAGE_REPORT=true
+python3 profiling/baseline/run.py sequential noReuse fixed fixedNoReuse --repeat 3
+python3 profiling/baseline/run.py rate density bench --repeat 3</code></pre>
+        <p>Look under <code>target/baseline/</code> for logs, summaries, exit codes and server observations. On macOS the runner also records process statistics. Review each result even if the runner completes.</p>
+        <p>These commands test the current checkout. For the historical baseline, copy the <a href="https://github.com/huskercane/k6-rs/tree/main/profiling/baseline">probe directory</a> into a separate checkout of <code>b5186ed</code>. See the <a href="https://github.com/huskercane/k6-rs/blob/main/docs/benchmarks/2027-01-01/README.md">full report</a> for the original test order and additional probes.</p>
+        <p class="next"><a href="../soak-testing/">Plan a longer test →</a></p>
+      </article>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap">
+      <p><strong>k6-rs</strong> · An independent Rust project with partial k6 support.</p>
+      <a href="https://github.com/huskercane/k6-rs/issues/new/choose">Give feedback</a>
+      <a href="https://github.com/huskercane/k6-rs/discussions">Discussions</a>
+      <a href="https://github.com/huskercane/k6-rs/releases">Releases</a>
+    </div>
+  </footer>
+</body>
+</html>

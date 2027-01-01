@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Soak testing with k6 scripts in Rust | k6-rs</title>
+  <meta name="description" content="Run a small local soak test with k6-rs. Learn how to track successful requests, memory, tag cardinality, sockets and the effects of longer tests.">
+  <link rel="canonical" href="https://huskercane.github.io/k6-rs/soak-testing/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://huskercane.github.io/k6-rs/soak-testing/">
+  <meta property="og:title" content="Soak testing with k6 scripts in Rust | k6-rs">
+  <meta property="og:description" content="Run a small local soak test with k6-rs. Learn how to track successful requests, memory, tag cardinality, sockets and the effects of longer tests.">
+  <meta name="theme-color" content="#f7f8f3">
+  <link rel="icon" href="../mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../style.css">
+  <script src="../copy.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="wrap">
+      <a class="brand" href="../" aria-label="k6-rs home"><img src="../mark.svg" width="32" height="32" alt="">k6-rs</a>
+      <nav aria-label="Documentation">
+        <a href="../getting-started/">Get started</a>
+        <a href="../compatibility/">Compatibility</a>
+        <a href="../comparison/">Compare</a>
+        <a href="../benchmarks/">Benchmarks</a>
+        <a href="../soak-testing/" aria-current="page">Soak testing</a>
+        <a href="../blog/">Field notes</a>
+      </nav>
+      <a class="github" href="https://github.com/huskercane/k6-rs">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+  <main id="main" class="guide">
+    <div class="intro">
+      <p class="eyebrow">Workload guide</p>
+      <h1>Plan a soak test with k6-rs</h1>
+      <p class="lead">A soak test holds a workload steady long enough to reveal changes in latency, errors and resource use. Begin with 30 seconds on loopback to check the setup.</p>
+    </div>
+    <div class="layout">
+      <aside class="toc" aria-label="On this page">
+        <p class="eyebrow">On this page</p>
+        <a href="#pilot">Start a local pilot</a>
+        <a href="#measure">Track both processes</a>
+        <a href="#tags">Keep tags stable</a>
+        <a href="#extend">Extend one step at a time</a>
+        <a class="report-link" href="https://github.com/huskercane/k6-rs/issues/new/choose">Report a difference ↗</a>
+      </aside>
+      <article class="prose">
+        <h2 id="pilot">Start a local pilot</h2>
+        <p><a href="../getting-started/#install">Install k6-rs</a>, then serve a new, empty directory with Python 3. Leave this terminal open so you can see the server’s request log.</p>
+        <pre><code>mkdir soak-local
+python3 -m http.server 8877 --bind 127.0.0.1 --directory soak-local</code></pre>
+        <p>In another terminal, save this file as <code>soak.js</code> outside the served directory. Each virtual user (VU) makes one request, checks for a 200 response and waits one second.</p>
+        <pre><code>import http from 'k6/http';
+import { check, sleep } from 'k6';
+
+export const options = {
+  vus: 2,
+  duration: '30s',
+  discardResponseBodies: true,
+};
+
+export default function () {
+  const res = http.get('http://127.0.0.1:8877/');
+  check(res, { 'healthy': (r) =&gt; r.status === 200 });
+  sleep(1);
+}</code></pre>
+        <pre><code>k6-rs run --summary-export soak.json soak.js</code></pre>
+        <p>With two VUs, expect about two requests per second if responses are fast. As responses slow down, these users wait longer between starts. Use the server log to check arrivals and the summary to check completions, failed requests and checks. Stop the server with <kbd>Ctrl</kbd> + <kbd>C</kbd> when done.</p>
+        <h2 id="measure">Track both processes</h2>
+        <p>The Python server is a local smoke test. For a longer experiment, use a dedicated target you control. Keep the generator and server measurements separate, and agree on resource limits and stop conditions before starting.</p>
+        <table>
+<thead><tr><th scope="col">Where</th><th scope="col">What to record at fixed intervals</th></tr></thead>
+<tbody>
+<tr><th scope="row">Generator</th><td>Resident memory (RSS), CPU, socket and file descriptor counts, active VUs, errors and dropped iterations</td></tr>
+<tr><th scope="row">Server</th><td>Arrivals, unique requests, completions, status codes, latency and resource use</td></tr>
+<tr><th scope="row">Output</th><td>Samples received, missing intervals, write errors and disk space</td></tr>
+</tbody></table>
+        <p>On macOS or Linux, use your process monitor to find the generator’s PID. Replace <code>12345</code> below with that PID to sample elapsed time, resident memory in KiB and CPU usage.</p>
+        <pre><code>ps -p 12345 -o etime,rss,%cpu</code></pre>
+        <p>Save the script, engine revision, machine details, time of each sample and summary for every run. A final peak value alone cannot show whether memory stabilized after warmup.</p>
+        <h2 id="tags">Keep tags stable</h2>
+        <p>Use fixed paths and a small set of tag values. Log request IDs at the server instead of attaching them to every metric. In a <a href="https://github.com/huskercane/k6-rs/blob/main/docs/benchmarks/2027-01-01/README.md">single-trial probe</a>, changing from one tag value to 64 increased k6-rs peak RSS from 19.2 to 269.3 MiB with the same 64 GETs.</p>
+        <p>That result shows sensitivity to the number of distinct values. To test whether memory grows with time, keep the set of values constant as the run gets longer.</p>
+        <h2 id="extend">Extend one step at a time</h2>
+        <ol>
+<li>After a clean pilot, change the duration to <code>30m</code>. Keep concurrency, URLs, tags and output settings fixed.</li>
+<li>Compare early and late intervals. Investigate rising errors, memory, open sockets or lost output before extending to <code>2h</code> and eventually <code>8h</code>.</li>
+<li>In a separate run, introduce a controlled slowdown on your own test server. Record whether request delivery and resource use recover afterward.</li>
+</ol>
+        <aside class="note">These durations are a test plan. The published <a href="../benchmarks/">short benchmarks</a> leave long-run stability open. Share a redacted timeline and both sets of counts in <a href="https://github.com/huskercane/k6-rs/discussions">Discussions</a>.</aside>
+        <p class="next"><a href="../benchmarks/">Review the short benchmark results →</a></p>
+      </article>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap">
+      <p><strong>k6-rs</strong> · An independent Rust project with partial k6 support.</p>
+      <a href="https://github.com/huskercane/k6-rs/issues/new/choose">Give feedback</a>
+      <a href="https://github.com/huskercane/k6-rs/discussions">Discussions</a>
+      <a href="https://github.com/huskercane/k6-rs/releases">Releases</a>
+    </div>
+  </footer>
+</body>
+</html>

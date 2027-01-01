@@ -21,7 +21,7 @@ jobs:
     name: Spike (http_get)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -29,7 +29,7 @@ jobs:
           toolchain: "1.99.1"
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
@@ -41,7 +41,7 @@ jobs:
 
       - name: Cache upstream k6 binary
         id: cache-k6
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/bin/k6
           key: k6-upstream-${{ env.K6_UPSTREAM_VERSION }}-linux-amd64

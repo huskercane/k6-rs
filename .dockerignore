@@ -1,0 +1,12 @@
+# Only send the workspace manifests and build inputs to Docker.
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/*/
+!crates/*/Cargo.toml
+!crates/*/src/
+!crates/*/src/**
+**/.env*
+**/*.pem
+**/*.key

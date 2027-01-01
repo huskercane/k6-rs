@@ -1,0 +1,35 @@
+name: k6 compatibility report
+description: A script, option, or metric behaves differently in k6-rs and Grafana k6.
+title: "[Compatibility] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share the smallest example you can. This issue will be public. Replace real endpoints, account details, credentials, and private data with placeholders.
+  - type: input
+    id: environment
+    attributes:
+      label: Versions and platform
+      description: Include the k6-rs release or commit, Grafana k6 version if available, OS, and CPU architecture.
+      placeholder: k6-rs v0.5.0, k6 v2.4.0, macOS arm64
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How can we reproduce this?
+      description: Include the command, script or options, and any server behavior needed. Mention whether this happens every time.
+    validations:
+      required: true
+  - type: textarea
+    id: comparison
+    attributes:
+      label: What happened, and what did you expect?
+      description: Compare the two runs if possible. Relevant details might include exit codes, summary metrics, or request counts observed by your server.
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: How does this affect your tests?
+      description: Tell us if you found a workaround or if this blocks a particular workload.

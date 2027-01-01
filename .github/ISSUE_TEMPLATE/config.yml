@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Ask a question or share a workload
+    url: https://github.com/huskercane/k6-rs/discussions
+    about: Discuss setup, performance results, or a script you want to migrate.

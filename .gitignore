@@ -24,3 +24,6 @@ perf.data.old
 flamegraph*.svg
 /scratchpad/
 /.claude/
+
+# The documentation logo is a source asset.
+!/site/mark.svg

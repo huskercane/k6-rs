@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Getting started with the k6-rs Rust load tester | k6-rs</title>
+  <meta name="description" content="Install the k6-rs CLI, run an offline JavaScript check with two virtual users and make one HTTP request to a local server.">
+  <link rel="canonical" href="https://huskercane.github.io/k6-rs/getting-started/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://huskercane.github.io/k6-rs/getting-started/">
+  <meta property="og:title" content="Getting started with the k6-rs Rust load tester | k6-rs">
+  <meta property="og:description" content="Install the k6-rs CLI, run an offline JavaScript check with two virtual users and make one HTTP request to a local server.">
+  <meta name="theme-color" content="#f7f8f3">
+  <link rel="icon" href="../mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../style.css">
+  <script src="../copy.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="wrap">
+      <a class="brand" href="../" aria-label="k6-rs home"><img src="../mark.svg" width="32" height="32" alt="">k6-rs</a>
+      <nav aria-label="Documentation">
+        <a href="../getting-started/" aria-current="page">Get started</a>
+        <a href="../compatibility/">Compatibility</a>
+        <a href="../comparison/">Compare</a>
+        <a href="../benchmarks/">Benchmarks</a>
+        <a href="../soak-testing/">Soak testing</a>
+        <a href="../blog/">Field notes</a>
+      </nav>
+      <a class="github" href="https://github.com/huskercane/k6-rs">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+  <main id="main" class="guide">
+    <div class="intro">
+      <p class="eyebrow">Quick start</p>
+      <h1>Run your first k6-rs script</h1>
+      <p class="lead">Start with a check that runs entirely on your machine. Then add one HTTP request and verify it arrived.</p>
+    </div>
+    <div class="layout">
+      <aside class="toc" aria-label="On this page">
+        <p class="eyebrow">On this page</p>
+        <a href="#install">Install the CLI</a>
+        <a href="#script">Save the offline example</a>
+        <a href="#result">Read the result</a>
+        <a href="#http">Send a local request</a>
+        <a href="#feedback">Tell us what changed</a>
+        <a class="report-link" href="https://github.com/huskercane/k6-rs/issues/new/choose">Report a difference ↗</a>
+      </aside>
+      <article class="prose">
+        <h2 id="install">Install the CLI</h2>
+        <p>With Homebrew, install k6-rs from the <a href="https://github.com/huskercane/homebrew-tap">project tap</a>. The tap currently packages v0.5.0.</p>
+        <pre><code>brew install huskercane/tap/k6-rs</code></pre>
+        <p>You can also download a <a href="https://github.com/huskercane/k6-rs/releases/latest">prebuilt binary</a>. Extract the archive and put <code>k6-rs</code> or <code>k6-rs.exe</code> on your PATH. If you run from the extracted directory, use <code>./k6-rs</code> on macOS or Linux and <code>.\k6-rs.exe</code> on Windows.</p>
+        <p>Check that your terminal can find the executable.</p>
+        <pre><code>k6-rs --help</code></pre>
+        <p>You should see a list of commands including <code>run</code>. Save the release tag with your results. The latest source and the published binaries can have different features.</p>
+        <h3>Prefer building from source?</h3>
+        <p>With Git, <a href="https://rustup.rs/">rustup</a> and a native build toolchain installed, run these commands from a new working directory. The repository selects its Rust version automatically.</p>
+        <pre><code>git clone https://github.com/huskercane/k6-rs.git
+cd k6-rs
+cargo install --locked --path crates/k6-cli
+git rev-parse --short HEAD</code></pre>
+        <p>The last line prints the commit for your test report. Cargo usually installs the command in <code>~/.cargo/bin</code>.</p>
+        <h2 id="script">Save the offline example</h2>
+        <p>Save this as <code>quickstart.js</code>. The options give two virtual users (VUs) six iterations to share. Each iteration checks a small shopping cart and pauses for 100 milliseconds.</p>
+        <pre><code>import { check, sleep } from 'k6';
+
+export const options = { vus: 2, iterations: 6 };
+
+export default function () {
+  const cart = JSON.parse('{"items":[12,8],"total":20}');
+  check(cart, {
+    'cart total matches': (c) =&gt; c.items[0] + c.items[1] === c.total,
+  });
+  sleep(0.1);
+}</code></pre>
+        <h2 id="result">Read the result</h2>
+        <p>From the directory containing the script, run the command below.</p>
+        <pre><code>k6-rs run quickstart.js</code></pre>
+        <p>Expect <strong>six iterations and six passing checks</strong>. The reported duration depends on your machine. Change <code>"total":20</code> to <code>"total":19</code> and rerun to see a failed check. Restore the original value before comparing with Grafana k6.</p>
+        <aside class="note">A check records a result. For a CI pass/fail decision, review <a href="../compatibility/#metrics">threshold limitations</a> and verify the exit code against Grafana k6.</aside>
+        <h2 id="http">Send a local request</h2>
+        <p>With Python 3 installed, start a server in an empty directory. This binds to loopback only. Leave that terminal running.</p>
+        <pre><code>mkdir k6-rs-local
+python3 -m http.server 8877 --bind 127.0.0.1 --directory k6-rs-local</code></pre>
+        <p>In a second terminal, save this as <code>local.js</code> outside the served directory.</p>
+        <pre><code>import http from 'k6/http';
+import { check } from 'k6';
+
+export const options = { vus: 1, iterations: 1 };
+
+export default function () {
+  const res = http.get('http://127.0.0.1:8877/');
+  check(res, { 'local server replies': (r) =&gt; r.status === 200 });
+}</code></pre>
+        <pre><code>k6-rs run local.js</code></pre>
+        <p>Look for one passing check and a <code>GET /</code> with status 200 in the server log. A warning about missing <code>sleep()</code> is expected for this single iteration. Stop the server with <kbd>Ctrl</kbd> + <kbd>C</kbd>. If the check fails, confirm the server started successfully and your proxy configuration allows loopback access.</p>
+        <h2 id="feedback">Tell us what changed</h2>
+        <p>If a script works in Grafana k6 and behaves differently here, <a href="https://github.com/huskercane/k6-rs/issues/new/choose">report the first difference</a>. Include a minimal script, command, version or commit and the relevant output. Replace secrets and private network names with placeholders.</p>
+        <p class="next"><a href="../comparison/">Run the same script with Grafana k6 →</a></p>
+      </article>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap">
+      <p><strong>k6-rs</strong> · An independent Rust project with partial k6 support.</p>
+      <a href="https://github.com/huskercane/k6-rs/issues/new/choose">Give feedback</a>
+      <a href="https://github.com/huskercane/k6-rs/discussions">Discussions</a>
+      <a href="https://github.com/huskercane/k6-rs/releases">Releases</a>
+    </div>
+  </footer>
+</body>
+</html>

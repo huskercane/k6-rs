@@ -50,7 +50,7 @@ impl Drop for ScenarioVus {
 }
 
 #[derive(Parser)]
-#[command(name = "k6-rs", about = "High-performance load testing tool")]
+#[command(name = "k6-rs", version, about)]
 struct Cli {
     /// Enable the REST API at this address (e.g. 127.0.0.1:6565). Empty disables it.
     #[arg(long, short = 'a', global = true)]

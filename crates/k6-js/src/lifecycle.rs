@@ -204,7 +204,7 @@ mod tests {
             assert_eq!(client.0.load(Ordering::SeqCst), sent);
             let snapshot = metrics.registry.snapshot(1.0);
             let counted = snapshot.counters.iter().find(|c| c.0 == "http_reqs");
-            assert_eq!(counted.map(|c| c.1), Some(sent as u64));
+            assert_eq!(counted.map(|c| c.1), Some(sent as f64));
         }
     }
 }

@@ -24,6 +24,7 @@
 //!                contain `:` and braces, e.g. URLs like `ssh://host:path` or
 //!                names like `http://${}.com`; only the FIRST `:` in a tag pair
 //!                is the key/value separator).
+//! As in k6, quotes around a key or value are not part of it: `{url:"a b"}`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -83,6 +84,11 @@ fn contains_reserved(s: &str) -> bool {
 /// literal braces inside values, so only `,` remains structural here.
 fn contains_reserved_value(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, b','))
+}
+
+/// Trim spaces, then quotes of either kind, whether or not they match.
+fn unquote(s: &str) -> &str {
+    s.trim().trim_matches(['"', '\''])
 }
 
 impl MetricSelector {
@@ -164,13 +170,13 @@ impl MetricSelector {
                         // contains a `:` after split, that's an extra
                         // colon and the grammar rejects it.
                         let mut parts = pair_trim.splitn(2, ':');
-                        let key = parts.next().unwrap_or("").trim();
+                        let key = unquote(parts.next().unwrap_or(""));
                         let Some(value_raw) = parts.next() else {
                             return Err(SelectorParseError::MalformedTagPair(
                                 pair_trim.to_string(),
                             ));
                         };
-                        let value = value_raw.trim();
+                        let value = unquote(value_raw);
                         if key.is_empty() {
                             return Err(SelectorParseError::MalformedTagPair(
                                 pair_trim.to_string(),
@@ -204,6 +210,11 @@ impl MetricSelector {
                 })
             }
         }
+    }
+
+    /// The name that snapshots use for a metric or a threshold's selector.
+    pub fn canonical_name(name: &str) -> String {
+        Self::parse(name).map_or_else(|_| name.to_owned(), |selector| selector.canonical())
     }
 
     /// Canonical serialization: `name{k1:v1,k2:v2}` with tags alphabetical

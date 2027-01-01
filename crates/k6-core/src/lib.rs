@@ -3,6 +3,7 @@ pub mod config;
 pub mod console;
 pub mod control;
 pub mod executor;
+pub mod histogram;
 pub mod metrics;
 pub mod output;
 pub mod selector;

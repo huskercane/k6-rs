@@ -72,13 +72,13 @@ impl Output for DuckDbOutput {
                     (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, *count, *rate)
                 }
                 MetricValue::Gauge { value, min, max } => {
-                    (*value, *min, 0.0, *max, 0.0, 0.0, 0, 0.0)
+                    (*value, *min, 0.0, *max, 0.0, 0.0, 0.0, 0.0)
                 }
                 MetricValue::Rate {
                     rate,
                     passes: _passes,
                     total,
-                } => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, *total, *rate),
+                } => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, *total as f64, *rate),
                 MetricValue::Trend {
                     avg,
                     min,
@@ -87,7 +87,7 @@ impl Output for DuckDbOutput {
                     p90,
                     p95,
                     count,
-                } => (*avg, *min, *med, *max, *p90, *p95, *count, 0.0),
+                } => (*avg, *min, *med, *max, *p90, *p95, *count as f64, 0.0),
             };
 
             writeln!(
@@ -177,9 +177,10 @@ mod tests {
 
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
+            rate_names: Default::default(),
             group_tree: crate::metrics::GroupSnapshot::default(),
             tagged: Default::default(),
-            counters: vec![("http_reqs".to_string(), 100, 10.0)],
+            counters: vec![("http_reqs".to_string(), 100.0, 10.0)],
             gauges: vec![],
             rates: vec![],
             trends: vec![(
@@ -224,6 +225,7 @@ mod tests {
 
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
+            rate_names: Default::default(),
             group_tree: crate::metrics::GroupSnapshot::default(),
             tagged: crate::metrics::TaggedSnapshot {
                 counters: vec![(
@@ -231,7 +233,7 @@ mod tests {
                         name: "custom_metric".into(),
                         tags: [("name".into(), "a\"b".into())].into(),
                     },
-                    1,
+                    1.0,
                     1.0,
                 )],
                 ..Default::default()

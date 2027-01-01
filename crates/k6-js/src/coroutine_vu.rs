@@ -677,7 +677,7 @@ mod tests {
                 metrics
                     .registry
                     .counter_get("http_reqs{expected_response:true,method:GET,status:200}"),
-                2,
+                2.0,
                 "http_reqs recorded per request, coroutine-side"
             );
         });

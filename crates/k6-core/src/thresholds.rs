@@ -128,8 +128,7 @@ pub fn evaluate(
 
     for (metric, conditions) in thresholds {
         for t in conditions {
-            let result = evaluate_one(metric, &t.expression, snapshot);
-            results.push(result);
+            results.push(evaluate_one(metric, &t.expression, snapshot).0);
         }
     }
 
@@ -162,10 +161,11 @@ pub fn update_states(
     // Phase 1: update every state from the same snapshot.
     for (metric, configs) in thresholds {
         for t in configs {
-            let result = evaluate_one(metric, &t.expression, snapshot);
+            let (result, observed) = evaluate_one(metric, &t.expression, snapshot);
             let key = state_key(metric, &t.expression);
             let state = states.entry(key).or_default();
-            state.last_failed = !result.passed;
+            // As in k6, a metric cannot fail the run before its first sample.
+            state.last_failed = observed && !result.passed;
             if state.last_failed {
                 if state.failing_since.is_none() {
                     state.failing_since = Some(now);
@@ -211,28 +211,34 @@ fn state_key(metric: &str, expression: &str) -> String {
     format!("{metric}::{expression}")
 }
 
-fn evaluate_one(metric: &str, expr: &str, snapshot: &MetricsSnapshot) -> ThresholdResult {
+/// Also returns whether the metric has samples. The final evaluation takes one without
+/// samples as 0, except that a `Rate` has no value and passes.
+fn evaluate_one(metric: &str, expr: &str, snapshot: &MetricsSnapshot) -> (ThresholdResult, bool) {
     let parsed = match parse_condition(expr) {
         Some(c) => c,
         None => {
-            return ThresholdResult {
+            let result = ThresholdResult {
                 metric: metric.to_string(),
                 expression: expr.to_string(),
                 passed: false,
                 actual_value: 0.0,
             };
+            return (result, true);
         }
     };
 
-    let actual = resolve_stat(metric, &parsed.stat, snapshot);
-    let passed = compare(actual, &parsed.op, parsed.value);
+    let observed = resolve_stat(metric, &parsed.stat, snapshot);
+    let actual = observed.unwrap_or(0.0);
+    let passed = observed.is_none() && is_rate(metric, snapshot)
+        || compare(actual, &parsed.op, parsed.value);
 
-    ThresholdResult {
+    let result = ThresholdResult {
         metric: metric.to_string(),
         expression: expr.to_string(),
         passed,
         actual_value: actual,
-    }
+    };
+    (result, observed.is_some())
 }
 
 /// Compare a threshold key against a stored metric name. CG-5: normalizes
@@ -254,7 +260,13 @@ fn metric_names_match(threshold_key: &str, stored: &str) -> bool {
     }
 }
 
-fn resolve_stat(metric: &str, stat: &ThresholdStat, snapshot: &MetricsSnapshot) -> f64 {
+fn is_rate(metric: &str, snapshot: &MetricsSnapshot) -> bool {
+    let name = metric.split('{').next().unwrap_or(metric).trim();
+    snapshot.rate_names.contains(name)
+}
+
+/// `None` if no sample matches.
+fn resolve_stat(metric: &str, stat: &ThresholdStat, snapshot: &MetricsSnapshot) -> Option<f64> {
     // The registry aggregates a series for every threshold key, so exactly one
     // entry answers. Entries overlap (`m` contains `m{a:1}`): never add them up.
 
@@ -266,14 +278,14 @@ fn resolve_stat(metric: &str, stat: &ThresholdStat, snapshot: &MetricsSnapshot) 
         .iter()
         .find(|(n, _)| metric_names_match(metric, n))
     {
-        return match stat {
+        return Some(match stat {
             ThresholdStat::Avg => stats.avg,
             ThresholdStat::Min => stats.min,
             ThresholdStat::Max => stats.max,
             ThresholdStat::Med => stats.med,
             ThresholdStat::Percentile(p) => {
                 // Real arbitrary-percentile lookup against the snapshot's
-                // cloned HDR histogram. Falls back to the fixed snapshot
+                // cloned histogram. Falls back to the fixed snapshot
                 // stats only when the histogram is missing (e.g. legacy
                 // tests constructing TrendStats by hand without a backing
                 // registry); in production every trend has a histogram.
@@ -281,7 +293,7 @@ fn resolve_stat(metric: &str, stat: &ThresholdStat, snapshot: &MetricsSnapshot) 
                 // stored name, not the (possibly differently-canonicalized)
                 // threshold key.
                 if let Some(v) = crate::metrics::snapshot_percentile_ms(snapshot, stored_name, *p) {
-                    return v;
+                    return Some(v);
                 }
                 if (*p - 90.0).abs() < 0.5 {
                     stats.p90
@@ -296,7 +308,7 @@ fn resolve_stat(metric: &str, stat: &ThresholdStat, snapshot: &MetricsSnapshot) 
             ThresholdStat::Count => stats.count as f64,
             ThresholdStat::Value => stats.avg, // fallback
             _ => stats.avg,
-        };
+        });
     }
 
     // Check counter metrics
@@ -305,11 +317,11 @@ fn resolve_stat(metric: &str, stat: &ThresholdStat, snapshot: &MetricsSnapshot) 
         .iter()
         .find(|(n, _, _)| metric_names_match(metric, n))
     {
-        return match stat {
-            ThresholdStat::Count | ThresholdStat::Value => *value as f64,
+        return Some(match stat {
+            ThresholdStat::Count | ThresholdStat::Value => *value,
             ThresholdStat::Rate => *rate,
-            _ => *value as f64,
-        };
+            _ => *value,
+        });
     }
 
     // Check rate metrics (like http_req_failed, checks)
@@ -318,11 +330,11 @@ fn resolve_stat(metric: &str, stat: &ThresholdStat, snapshot: &MetricsSnapshot) 
         .iter()
         .find(|(n, _, _, _)| metric_names_match(metric, n))
     {
-        return match stat {
+        return Some(match stat {
             ThresholdStat::Rate | ThresholdStat::Value => *rate,
             ThresholdStat::Count => *total as f64,
             _ => *rate,
-        };
+        });
     }
 
     // Check gauge metrics
@@ -331,15 +343,15 @@ fn resolve_stat(metric: &str, stat: &ThresholdStat, snapshot: &MetricsSnapshot) 
         .iter()
         .find(|(n, _, _, _)| metric_names_match(metric, n))
     {
-        return match stat {
+        return Some(match stat {
             ThresholdStat::Min => *min,
             ThresholdStat::Max => *max,
             ThresholdStat::Value => *value,
             _ => *value,
-        };
+        });
     }
 
-    0.0
+    None
 }
 
 fn compare(actual: f64, op: &ThresholdOp, expected: f64) -> bool {
@@ -348,8 +360,8 @@ fn compare(actual: f64, op: &ThresholdOp, expected: f64) -> bool {
         ThresholdOp::Lte => actual <= expected,
         ThresholdOp::Gt => actual > expected,
         ThresholdOp::Gte => actual >= expected,
-        ThresholdOp::Eq => (actual - expected).abs() < f64::EPSILON,
-        ThresholdOp::Neq => (actual - expected).abs() >= f64::EPSILON,
+        ThresholdOp::Eq => actual == expected,
+        ThresholdOp::Neq => actual != expected,
     }
 }
 
@@ -413,11 +425,12 @@ mod tests {
     fn sample_snapshot() -> MetricsSnapshot {
         MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
+            rate_names: Default::default(),
             group_tree: crate::metrics::GroupSnapshot::default(),
             tagged: Default::default(),
             counters: vec![
-                ("http_reqs".to_string(), 1000, 100.0),
-                ("iterations".to_string(), 500, 50.0),
+                ("http_reqs".to_string(), 1000.0, 100.0),
+                ("iterations".to_string(), 500.0, 50.0),
             ],
             gauges: vec![("vus".to_string(), 10.0, 1.0, 10.0)],
             rates: vec![
@@ -689,6 +702,7 @@ mod tests {
         use crate::metrics::TrendStats;
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
+            rate_names: Default::default(),
             group_tree: crate::metrics::GroupSnapshot::default(),
             tagged: Default::default(),
             counters: vec![],
@@ -766,9 +780,9 @@ mod tests {
                 tagged_series_limit,
             );
             let tag = |k: &str, v: &str| (k.to_string(), v.to_string());
-            reg.counter_add_tagged("name", 4, &[tag("a", "1")]);
-            reg.counter_add_tagged("name", 3, &[tag("a", "1"), tag("b", "2")]);
-            reg.counter_add("name", 1);
+            reg.counter_add_tagged("name", 4.0, &[tag("a", "1")]);
+            reg.counter_add_tagged("name", 3.0, &[tag("a", "1"), tag("b", "2")]);
+            reg.counter_add("name", 1.0);
             for snapshot in [reg.snapshot(2.0), reg.snapshot_with_tagged_series(2.0)] {
                 let results = evaluate(&thresholds, &snapshot);
                 assert!(results.all_passed(), "{results:?}");
@@ -786,6 +800,7 @@ mod tests {
         use crate::metrics::TrendStats;
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
+            rate_names: Default::default(),
             group_tree: crate::metrics::GroupSnapshot::default(),
             tagged: Default::default(),
             counters: vec![],
@@ -843,7 +858,7 @@ mod tests {
     fn snapshot_with_counter(name: &str, value: u64) -> MetricsSnapshot {
         use crate::metrics::MetricsRegistry;
         let reg = MetricsRegistry::new();
-        reg.counter_add(name, value);
+        reg.counter_add(name, value as f64);
         reg.snapshot(1.0)
     }
 
@@ -972,7 +987,7 @@ mod tests {
         use crate::metrics::MetricsRegistry;
         let reg = MetricsRegistry::new();
         for _ in 0..100 {
-            reg.counter_add("http_reqs", 1);
+            reg.counter_add("http_reqs", 1.0);
         }
 
         // Threshold: aborts if rate is below 10/s. With 100 events over
@@ -1030,8 +1045,8 @@ mod tests {
 
         use crate::metrics::MetricsRegistry;
         let reg = MetricsRegistry::new();
-        reg.counter_add("http_reqs", 100); // 100 < 5 → fail
-        reg.counter_add("iterations", 50); // 50 > 9999 → fail
+        reg.counter_add("http_reqs", 100.0); // 100 < 5 → fail
+        reg.counter_add("iterations", 50.0); // 50 > 9999 → fail
         let snap = reg.snapshot(1.0);
 
         let mut states = HashMap::new();
@@ -1076,6 +1091,7 @@ mod tests {
         // Simulate tagged metrics in snapshot
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
+            rate_names: Default::default(),
             group_tree: crate::metrics::GroupSnapshot::default(),
             tagged: Default::default(),
             counters: vec![],

@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use parking_lot::RwLock;
 
+use crate::histogram::Histogram;
 use crate::output::event_stream::{EventSink, MetricKind, SinkEvent};
 use crate::selector::MetricSelector;
 use crate::traits::HttpExchange;
@@ -38,6 +39,8 @@ const OVERFLOW_TAG: (&str, &str) = ("k6rs_overflow", "true");
 /// maintained in parallel for threshold expressions.
 pub struct MetricsRegistry {
     metric_contains: Mutex<HashMap<String, String>>,
+    /// Every `Rate`, with or without samples.
+    rate_names: Mutex<HashSet<String>>,
     counters: Mutex<Families<CounterMetric>>,
     gauges: Mutex<Families<GaugeMetric>>,
     rates: Mutex<Families<RateMetric>>,
@@ -220,7 +223,7 @@ impl GroupNode {
 
     /// Snapshot this node and its descendants. DFS, parent before children.
     fn snapshot(&self) -> GroupSnapshot {
-        let duration = if self.group_duration.count == 0 {
+        let duration = if self.group_duration.histogram.count() == 0 {
             None
         } else {
             Some(self.group_duration.stats())
@@ -277,17 +280,17 @@ fn group_path_segments(group_path: &str) -> Vec<&str> {
 /// A monotonically increasing counter (e.g., http_reqs, iterations, data_sent).
 #[derive(Debug)]
 struct CounterMetric {
-    value: u64,
+    value: f64,
 }
 
 impl Aggregate for CounterMetric {
-    type Sample = u64;
+    type Sample = f64;
 
     fn new() -> Self {
-        Self { value: 0 }
+        Self { value: 0.0 }
     }
 
-    fn record(&mut self, value: u64) {
+    fn record(&mut self, value: f64) {
         self.value += value;
     }
 }
@@ -295,7 +298,7 @@ impl Aggregate for CounterMetric {
 impl CounterMetric {
     fn per_second(&self, duration_secs: f64) -> f64 {
         if duration_secs > 0.0 {
-            self.value as f64 / duration_secs
+            self.value / duration_secs
         } else {
             0.0
         }
@@ -370,15 +373,11 @@ pub struct CheckRecord {
     pub fails: AtomicU64,
 }
 
-/// A trend metric backed by HdrHistogram for percentile calculations.
-/// (e.g., http_req_duration, iteration_duration).
-#[derive(Debug, Clone)]
+/// A trend metric (e.g., http_req_duration, iteration_duration).
+#[derive(Debug, Clone, Default)]
 pub struct TrendMetric {
-    histogram: hdrhistogram::Histogram<u64>,
-    pub count: u64,
-    pub sum: f64,
-    pub min: f64,
-    pub max: f64,
+    histogram: Histogram,
+    sum: f64,
 }
 
 /// The type of data a metric contains (affects display formatting).
@@ -391,10 +390,7 @@ pub enum MetricContains {
 
 /// Snapshot of a trend metric's statistics.
 ///
-/// `p99` was added when the underlying HDR histogram became the source of
-/// truth for percentiles. Before that, threshold evaluations against `p(99)`
-/// silently snapped to `p95` — see [`MetricsSnapshot::trend_histograms`] for
-/// how arbitrary `p(x)` is now resolved.
+/// [`MetricsSnapshot::trend_histograms`] answers other percentiles.
 #[derive(Debug, Clone, Default)]
 pub struct TrendStats {
     pub avg: f64,
@@ -413,18 +409,20 @@ pub struct TrendStats {
 /// each declared submetric with samples under its canonical selector. These
 /// overlap, so consumers must not add them up.
 ///
-/// `trend_histograms` carries cloned HDR histograms keyed by metric (or
+/// `trend_histograms` carries cloned histograms keyed by metric (or
 /// submetric) name. Threshold evaluation uses it to answer arbitrary `p(x)`
 /// queries — without it, the threshold engine would have to round to whatever
 /// fixed percentiles `TrendStats` exposes. Cloning is O(buckets) per trend, a
 /// one-time cost at snapshot time.
 #[derive(Debug, Clone, Default)]
 pub struct MetricsSnapshot {
-    pub counters: Vec<(String, u64, f64)>, // name, value, rate_per_sec
+    pub counters: Vec<(String, f64, f64)>, // name, value, rate_per_sec
     pub gauges: Vec<(String, f64, f64, f64)>, // name, value, min, max
     pub rates: Vec<(String, f64, u64, u64)>, // name, rate, passes, total
     pub trends: Vec<(String, TrendStats)>, // name, stats
-    pub trend_histograms: HashMap<String, hdrhistogram::Histogram<u64>>,
+    pub trend_histograms: HashMap<String, Histogram>,
+    /// Every `Rate` metric. Unlike the others, one without samples passes thresholds.
+    pub rate_names: HashSet<String>,
     /// First-class snapshot of the run's group tree (CG-2). Replaces the
     /// flat `checks_per` and `groups` fields that used to derive the tree
     /// at summary-build time. Root has `name == ""` and `path == ""`.
@@ -443,7 +441,7 @@ pub struct SeriesId {
 /// Same columns as the fields of [`MetricsSnapshot`].
 #[derive(Debug, Clone, Default)]
 pub struct TaggedSnapshot {
-    pub counters: Vec<(SeriesId, u64, f64)>,
+    pub counters: Vec<(SeriesId, f64, f64)>,
     pub gauges: Vec<(SeriesId, f64, f64, f64)>,
     pub rates: Vec<(SeriesId, f64, u64, u64)>,
     pub trends: Vec<(SeriesId, TrendStats)>,
@@ -453,97 +451,56 @@ impl Aggregate for TrendMetric {
     type Sample = f64;
 
     fn new() -> Self {
-        Self {
-            // Record values in microseconds. The histogram starts small and
-            // grows to the largest value seen: 1 second takes about 80 KiB.
-            histogram: hdrhistogram::Histogram::new(3).expect("valid histogram params"),
-            count: 0,
-            sum: 0.0,
-            min: f64::MAX,
-            max: f64::MIN,
-        }
+        Self::default()
     }
 
-    fn record(&mut self, value_ms: f64) {
-        self.count += 1;
-        self.sum += value_ms;
-        if value_ms < self.min {
-            self.min = value_ms;
-        }
-        if value_ms > self.max {
-            self.max = value_ms;
-        }
-        // The HDR histogram has a minimum recordable value of 1µs. Skip the
-        // histogram for sub-µs samples instead of flooring them at 1µs as the
-        // previous code did — a phase that legitimately has zero samples
-        // (e.g. http_req_blocked when reqwest can't observe it) used to
-        // report a 1µs p95, which the conformance harness then flagged as
-        // drift against upstream's real numbers. Aggregates count/sum/avg/
-        // min/max keep using the true value, so the only fidelity loss is
-        // that sub-µs samples are excluded from percentile calculation.
-        let micros = (value_ms * 1000.0) as u64;
-        if micros >= 1 {
-            let _ = self.histogram.record(micros);
-        }
+    fn record(&mut self, value: f64) {
+        self.histogram.record(value);
+        self.sum += value;
     }
 }
 
 impl TrendMetric {
     fn stats(&self) -> TrendStats {
-        if self.count == 0 {
+        let histogram = &self.histogram;
+        let count = histogram.count();
+        if count == 0 {
             return TrendStats::default();
         }
-        let quantile = |q: f64| -> f64 {
-            if self.histogram.len() == 0 {
-                // All recorded samples were sub-µs (e.g. a phase that was
-                // never measured and recorded a stream of zeros). The
-                // honest report is 0, not the histogram's bottom bucket.
-                0.0
-            } else {
-                self.histogram.value_at_quantile(q) as f64 / 1000.0
-            }
-        };
         TrendStats {
-            avg: self.sum / self.count as f64,
-            min: self.min,
-            med: quantile(0.5),
-            max: self.max,
-            p90: quantile(0.9),
-            p95: quantile(0.95),
-            p99: quantile(0.99),
-            count: self.count,
+            avg: self.sum / count as f64,
+            min: histogram.min(),
+            med: histogram.percentile(50.0),
+            max: histogram.max(),
+            p90: histogram.percentile(90.0),
+            p95: histogram.percentile(95.0),
+            p99: histogram.percentile(99.0),
+            count,
         }
-    }
-
-    /// Clone the underlying histogram so callers (e.g. threshold evaluation)
-    /// can answer arbitrary `p(x)` queries against a snapshot. Cost is
-    /// O(buckets) per call.
-    fn clone_histogram(&self) -> hdrhistogram::Histogram<u64> {
-        self.histogram.clone()
     }
 }
 
-/// Convert a percentile (as a 0-100 quantile) into a millisecond value by
-/// querying the cloned histogram in a snapshot. Returns 0.0 if the histogram
-/// is empty (all sub-µs samples) or the percentile is out of range.
-///
-/// Used by threshold evaluation for arbitrary `p(x)` lookups.
+/// The value of a trend in a snapshot at a percentile from 0 to 100. `None` if the
+/// snapshot has no such trend.
 pub fn snapshot_percentile_ms(
     snapshot: &MetricsSnapshot,
     metric: &str,
     percentile: f64,
 ) -> Option<f64> {
-    let hist = snapshot.trend_histograms.get(metric)?;
-    if hist.len() == 0 {
-        return Some(0.0);
-    }
-    let q = (percentile / 100.0).clamp(0.0, 1.0);
-    Some(hist.value_at_quantile(q) as f64 / 1000.0)
+    Some(
+        snapshot
+            .trend_histograms
+            .get(metric)?
+            .percentile(percentile),
+    )
 }
 
 impl MetricsRegistry {
     /// Metadata registered once per JS metric constructor, not per sample.
-    pub fn register_contains(&self, name: &str, contains: &str) {
+    pub fn register(&self, name: &str, kind: MetricKind, contains: &str) {
+        if kind == MetricKind::Rate {
+            self.rate_names.lock().unwrap().insert(name.to_owned());
+        }
         self.metric_contains
             .lock()
             .unwrap()
@@ -598,6 +555,7 @@ impl MetricsRegistry {
         }
         Self {
             metric_contains: Mutex::default(),
+            rate_names: Mutex::new(["checks", "http_req_failed"].map(String::from).into()),
             counters: Mutex::default(),
             gauges: Mutex::default(),
             rates: Mutex::default(),
@@ -722,29 +680,37 @@ impl MetricsRegistry {
 
     // --- Counter operations ---
 
-    pub fn counter_add(&self, name: &str, value: u64) {
+    pub fn counter_add(&self, name: &str, value: f64) {
         self.record_counter(name, value, &Context::default());
     }
 
-    pub fn counter_add_tagged(&self, name: &str, value: u64, tags: &[(String, String)]) {
+    pub fn counter_add_tagged(&self, name: &str, value: f64, tags: &[(String, String)]) {
         self.record_counter(name, value, &self.tagged(tags));
     }
 
-    fn record_counter(&self, name: &str, value: u64, context: &Context) {
+    fn record_counter(&self, name: &str, value: f64, context: &Context) {
         self.record(&self.counters, name, value, context);
-        self.emit_to_sinks(MetricKind::Counter, name, value as f64, context);
+        self.emit_to_sinks(MetricKind::Counter, name, value, context);
     }
 
     /// The count of a metric, or of a submetric declared at construction.
-    pub fn counter_get(&self, name: &str) -> u64 {
-        find_series(&self.counters.lock().unwrap(), name).map_or(0, |c| c.value)
+    pub fn counter_get(&self, name: &str) -> f64 {
+        find_series(&self.counters.lock().unwrap(), name).map_or(0.0, |c| c.value)
     }
 
     // --- Gauge operations ---
 
     pub fn gauge_set(&self, name: &str, value: f64) {
-        self.record(&self.gauges, name, value, &Context::default());
-        self.emit_to_sinks(MetricKind::Gauge, name, value, &Context::default());
+        self.record_gauge(name, value, &Context::default());
+    }
+
+    pub fn gauge_set_tagged(&self, name: &str, value: f64, tags: &[(String, String)]) {
+        self.record_gauge(name, value, &self.tagged(tags));
+    }
+
+    fn record_gauge(&self, name: &str, value: f64, context: &Context) {
+        self.record(&self.gauges, name, value, context);
+        self.emit_to_sinks(MetricKind::Gauge, name, value, context);
     }
 
     pub fn gauge_get(&self, name: &str) -> f64 {
@@ -761,13 +727,20 @@ impl MetricsRegistry {
         self.record_rate(name, passed, &self.tagged(tags));
     }
 
+    /// Any value but 0 counts as passed. Event sinks receive the value itself.
+    pub fn rate_add_value_tagged(&self, name: &str, value: f64, tags: &[(String, String)]) {
+        self.record_rate_value(name, value, &self.tagged(tags));
+    }
+
+    /// For http_req_failed `passed` is actually `failed`, as in k6: the metric is the
+    /// rate of failures.
     fn record_rate(&self, name: &str, passed: bool, context: &Context) {
-        self.record(&self.rates, name, passed, context);
-        // Wire-format value: 1.0 if the tracked event occurred, 0.0 otherwise.
-        // For http_req_failed (where `passed` is actually `failed`), this
-        // matches upstream's per-sample emission semantic — each sample
-        // contributes one bool to the rate denominator.
-        self.emit_to_sinks(MetricKind::Rate, name, passed as u8 as f64, context);
+        self.record_rate_value(name, f64::from(passed), context);
+    }
+
+    fn record_rate_value(&self, name: &str, value: f64, context: &Context) {
+        self.record(&self.rates, name, value != 0.0, context);
+        self.emit_to_sinks(MetricKind::Rate, name, value, context);
     }
 
     /// (rate, passes, total) of a metric, or of a submetric declared at
@@ -894,7 +867,7 @@ impl MetricsRegistry {
             for (name, t) in family.reported(name) {
                 snapshot
                     .trend_histograms
-                    .insert(name.clone(), t.clone_histogram());
+                    .insert(name.clone(), t.histogram.clone());
                 snapshot.trends.push((name, t.stats()));
             }
         }
@@ -902,6 +875,7 @@ impl MetricsRegistry {
         snapshot.gauges.sort_by(|a, b| a.0.cmp(&b.0));
         snapshot.rates.sort_by(|a, b| a.0.cmp(&b.0));
         snapshot.trends.sort_by(|a, b| a.0.cmp(&b.0));
+        snapshot.rate_names = self.rate_names.lock().unwrap().clone();
         snapshot.group_tree = self.group_tree.lock().unwrap().snapshot();
         snapshot
     }
@@ -973,12 +947,12 @@ impl BuiltinMetrics {
     }
 
     pub fn record_iteration(&self, duration_ms: f64) {
-        self.registry.counter_add("iterations", 1);
+        self.registry.counter_add("iterations", 1.0);
         self.registry.trend_add("iteration_duration", duration_ms);
     }
 
     pub fn record_dropped_iteration(&self) {
-        self.registry.counter_add("dropped_iterations", 1);
+        self.registry.counter_add("dropped_iterations", 1.0);
     }
 
     /// Emit `count` dropped iterations in one sample. Upstream emits a single
@@ -988,7 +962,8 @@ impl BuiltinMetrics {
     /// computes the count, the caller emits it here.
     pub fn record_dropped_iterations(&self, count: u64) {
         if count > 0 {
-            self.registry.counter_add("dropped_iterations", count);
+            self.registry
+                .counter_add("dropped_iterations", count as f64);
         }
     }
 
@@ -1057,8 +1032,8 @@ impl BuiltinMetrics {
             ..Default::default()
         };
         let reg = &self.registry;
-        reg.record_counter("data_sent", exchange.data_sent, &untagged);
-        reg.record_counter("data_received", exchange.data_received, &untagged);
+        reg.record_counter("data_sent", exchange.data_sent as f64, &untagged);
+        reg.record_counter("data_received", exchange.data_received as f64, &untagged);
     }
 
     fn record_http_timings(
@@ -1068,7 +1043,7 @@ impl BuiltinMetrics {
         context: &Context,
     ) {
         let reg = &self.registry;
-        reg.record_counter("http_reqs", 1, context);
+        reg.record_counter("http_reqs", 1.0, context);
         // Upstream k6 semantic for http_req_failed: record the failure bool
         // directly. `passes` in the summary then = count of failed requests,
         // `fails` = count of non-failed, `rate` = failed/total (the failure
@@ -1089,7 +1064,7 @@ impl BuiltinMetrics {
     // --- WebSocket metrics ---
 
     pub fn record_ws_session(&self, duration_ms: f64, tags: &[(String, String)]) {
-        self.registry.counter_add_tagged("ws_sessions", 1, tags);
+        self.registry.counter_add_tagged("ws_sessions", 1.0, tags);
         self.registry
             .trend_add_tagged("ws_session_duration", duration_ms, tags);
     }
@@ -1100,12 +1075,12 @@ impl BuiltinMetrics {
     }
 
     pub fn record_ws_msg_sent(&self, tags: &[(String, String)]) {
-        self.registry.counter_add_tagged("ws_msgs_sent", 1, tags);
+        self.registry.counter_add_tagged("ws_msgs_sent", 1.0, tags);
     }
 
     pub fn record_ws_msg_received(&self, tags: &[(String, String)]) {
         self.registry
-            .counter_add_tagged("ws_msgs_received", 1, tags);
+            .counter_add_tagged("ws_msgs_received", 1.0, tags);
     }
 
     pub fn record_ws_ping(&self, duration_ms: f64, tags: &[(String, String)]) {
@@ -1115,7 +1090,7 @@ impl BuiltinMetrics {
     // --- gRPC metrics ---
 
     pub fn record_grpc_request(&self, duration_ms: f64, tags: &[(String, String)]) {
-        self.registry.counter_add_tagged("grpc_reqs", 1, tags);
+        self.registry.counter_add_tagged("grpc_reqs", 1.0, tags);
         self.registry
             .trend_add_tagged("grpc_req_duration", duration_ms, tags);
     }
@@ -1163,7 +1138,7 @@ mod tests {
         }
         for (name, selector) in names.iter().zip(&selectors) {
             let count = |name: &str| match name.split('{').next().unwrap() {
-                "http_reqs" => m.registry.counter_get(name),
+                "http_reqs" => m.registry.counter_get(name) as u64,
                 "http_req_failed" => m.registry.rate_get(name).2,
                 _ => m.registry.trend_stats(name).unwrap().count,
             };
@@ -1191,7 +1166,7 @@ mod tests {
         assert_eq!(names.len(), 8, "{names:?}");
         assert_eq!(snap.trend_histograms.len(), 8);
         assert!(snap.tagged.trends.is_empty());
-        assert_eq!(snap.counters, [("http_reqs".to_string(), 1_000, 1_000.0)]);
+        assert_eq!(snap.counters, [("http_reqs".to_string(), 1_000.0, 1_000.0)]);
         let selected = m
             .registry
             .trend_stats("http_req_duration{partition:7}")
@@ -1203,10 +1178,10 @@ mod tests {
     fn tagged_series_past_the_limit_are_aggregated_visibly() {
         let reg = MetricsRegistry::with_series(["hits{id:9}"], 3);
         for id in 0..10 {
-            reg.counter_add_tagged("hits", 2, &tags(&[("id", &id.to_string())]));
+            reg.counter_add_tagged("hits", 2.0, &tags(&[("id", &id.to_string())]));
         }
         // A series that already exists keeps counting after the limit.
-        reg.counter_add_tagged("hits", 2, &tags(&[("id", "0")]));
+        reg.counter_add_tagged("hits", 2.0, &tags(&[("id", "0")]));
 
         let snap = reg.snapshot_with_tagged_series(1.0);
         let series: Vec<_> = snap
@@ -1221,27 +1196,27 @@ mod tests {
         assert_eq!(
             series,
             [
-                ("id", "0", 4),
-                ("id", "1", 2),
-                ("id", "2", 2),
-                ("k6rs_overflow", "true", 14)
+                ("id", "0", 4.0),
+                ("id", "1", 2.0),
+                ("id", "2", 2.0),
+                ("k6rs_overflow", "true", 14.0)
             ]
         );
         assert_eq!(reg.overflowed_samples(), 7);
         // Thresholds do not depend on the optional series.
-        assert_eq!(reg.counter_get("hits"), 22);
-        assert_eq!(reg.counter_get("hits{id:9}"), 2);
+        assert_eq!(reg.counter_get("hits"), 22.0);
+        assert_eq!(reg.counter_get("hits{id:9}"), 2.0);
         assert!(reg.snapshot(1.0).tagged.counters.is_empty());
     }
 
     #[test]
     fn tag_values_with_separators_do_not_merge_series() {
         let reg = MetricsRegistry::with_series([], 10);
-        reg.counter_add_tagged("hits", 1, &tags(&[("a", "1,b:2")]));
-        reg.counter_add_tagged("hits", 1, &tags(&[("a", "1"), ("b", "2")]));
+        reg.counter_add_tagged("hits", 1.0, &tags(&[("a", "1,b:2")]));
+        reg.counter_add_tagged("hits", 1.0, &tags(&[("a", "1"), ("b", "2")]));
         // The same tags in another order, and a repeated key, are the same series.
-        reg.counter_add_tagged("hits", 1, &tags(&[("b", "2"), ("a", "1")]));
-        reg.counter_add_tagged("hits", 1, &tags(&[("a", "0"), ("b", "2"), ("a", "1")]));
+        reg.counter_add_tagged("hits", 1.0, &tags(&[("b", "2"), ("a", "1")]));
+        reg.counter_add_tagged("hits", 1.0, &tags(&[("a", "0"), ("b", "2"), ("a", "1")]));
         let series: Vec<_> = reg
             .snapshot_with_tagged_series(1.0)
             .tagged
@@ -1252,8 +1227,8 @@ mod tests {
         assert_eq!(
             series,
             [
-                (tags(&[("a", "1"), ("b", "2")]), 3),
-                (tags(&[("a", "1,b:2")]), 1),
+                (tags(&[("a", "1"), ("b", "2")]), 3.0),
+                (tags(&[("a", "1,b:2")]), 1.0),
             ]
         );
     }
@@ -1270,10 +1245,10 @@ mod tests {
     #[test]
     fn counter_basic() {
         let reg = MetricsRegistry::new();
-        reg.counter_add("http_reqs", 1);
-        reg.counter_add("http_reqs", 1);
-        reg.counter_add("http_reqs", 5);
-        assert_eq!(reg.counter_get("http_reqs"), 7);
+        reg.counter_add("http_reqs", 1.0);
+        reg.counter_add("http_reqs", 1.0);
+        reg.counter_add("http_reqs", 5.0);
+        assert_eq!(reg.counter_get("http_reqs"), 7.0);
     }
 
     #[test]
@@ -1336,7 +1311,7 @@ mod tests {
     fn snapshot_resolves_arbitrary_percentile_via_histogram() {
         // P0.1 regression: before this change, only p90/p95 were precomputed;
         // any other percentile snapped to p95 in threshold evaluation. The
-        // snapshot now carries the cloned HDR histogram so arbitrary p(x)
+        // snapshot now carries the cloned histogram so arbitrary p(x)
         // queries return the real value.
         let reg = MetricsRegistry::new();
         for i in 1..=1000 {
@@ -1376,8 +1351,8 @@ mod tests {
     #[test]
     fn snapshot_sorted() {
         let reg = MetricsRegistry::new();
-        reg.counter_add("z_counter", 1);
-        reg.counter_add("a_counter", 2);
+        reg.counter_add("z_counter", 1.0);
+        reg.counter_add("a_counter", 2.0);
         reg.trend_add("z_trend", 10.0);
         reg.trend_add("a_trend", 20.0);
 
@@ -1403,7 +1378,7 @@ mod tests {
         m.record_http_request(&timings, false);
         m.record_http_request(&timings, true); // failed
 
-        assert_eq!(m.registry.counter_get("http_reqs"), 3);
+        assert_eq!(m.registry.counter_get("http_reqs"), 3.0);
 
         // Upstream-compatible: 1 failed out of 3 → failure rate = 1/3.
         let (fail_rate, passes, total) = m.registry.rate_get("http_req_failed");
@@ -1459,10 +1434,7 @@ mod tests {
     }
 
     #[test]
-    fn trend_mixed_zero_and_nonzero_percentiles_reflect_nonzero_only() {
-        // 90 zero samples + 10 samples of 100ms. avg should reflect the mix,
-        // but p50/p90/p95 should reflect only the non-zero population since
-        // sub-µs samples are excluded from the histogram.
+    fn zero_samples_count_in_percentiles() {
         let mut t = TrendMetric::new();
         for _ in 0..90 {
             t.record(0.0);
@@ -1473,11 +1445,8 @@ mod tests {
         let s = t.stats();
         assert_eq!(s.count, 100);
         assert!((s.avg - 10.0).abs() < 0.1, "avg = 1000/100 = 10ms");
-        assert!(
-            (s.med - 100.0).abs() < 2.0,
-            "p50 over the 10 non-zero samples"
-        );
-        assert!((s.p95 - 100.0).abs() < 2.0);
+        assert_eq!(s.med, 0.0);
+        assert_eq!(s.p95, 100.0);
     }
 
     #[test]
@@ -1674,8 +1643,8 @@ mod tests {
         m.record_iteration(200.0);
         m.record_dropped_iteration();
 
-        assert_eq!(m.registry.counter_get("iterations"), 2);
-        assert_eq!(m.registry.counter_get("dropped_iterations"), 1);
+        assert_eq!(m.registry.counter_get("iterations"), 2.0);
+        assert_eq!(m.registry.counter_get("dropped_iterations"), 1.0);
 
         let stats = m.registry.trend_stats("iteration_duration").unwrap();
         assert_eq!(stats.count, 2);
@@ -1691,7 +1660,7 @@ mod tests {
             let reg = Arc::clone(&reg);
             handles.push(std::thread::spawn(move || {
                 for i in 0..100 {
-                    reg.counter_add("http_reqs", 1);
+                    reg.counter_add("http_reqs", 1.0);
                     reg.trend_add("http_req_duration", i as f64);
                     reg.rate_add("checks", i % 2 == 0);
                 }
@@ -1702,7 +1671,7 @@ mod tests {
             h.join().unwrap();
         }
 
-        assert_eq!(reg.counter_get("http_reqs"), 2000);
+        assert_eq!(reg.counter_get("http_reqs"), 2000.0);
 
         let stats = reg.trend_stats("http_req_duration").unwrap();
         assert_eq!(stats.count, 2000);
@@ -1715,10 +1684,10 @@ mod tests {
     #[test]
     fn snapshot_with_rate() {
         let reg = MetricsRegistry::new();
-        reg.counter_add("http_reqs", 100);
+        reg.counter_add("http_reqs", 100.0);
 
         let snap = reg.snapshot(10.0); // 10 seconds
-        assert_eq!(snap.counters[0].1, 100); // value
+        assert_eq!(snap.counters[0].1, 100.0); // value
         assert!((snap.counters[0].2 - 10.0).abs() < 0.01); // rate = 100/10
     }
 
@@ -1734,17 +1703,17 @@ mod tests {
             ],
             0,
         );
-        for (status, count) in [("200", 3), ("500", 7)] {
+        for (status, count) in [("200", 3.0), ("500", 7.0)] {
             reg.counter_add_tagged(
                 "http_reqs",
                 count,
                 &tags(&[("status", status), ("method", "GET")]),
             );
         }
-        assert_eq!(reg.counter_get("http_reqs"), 10);
-        assert_eq!(reg.counter_get("http_reqs{method:GET}"), 10);
-        assert_eq!(reg.counter_get("http_reqs{status:200}"), 3);
-        assert_eq!(reg.counter_get("http_reqs{method:GET,status:500}"), 7);
+        assert_eq!(reg.counter_get("http_reqs"), 10.0);
+        assert_eq!(reg.counter_get("http_reqs{method:GET}"), 10.0);
+        assert_eq!(reg.counter_get("http_reqs{status:200}"), 3.0);
+        assert_eq!(reg.counter_get("http_reqs{method:GET,status:500}"), 7.0);
 
         let snap = reg.snapshot(1.0);
         let names: Vec<_> = snap.counters.iter().map(|c| c.0.as_str()).collect();
@@ -1772,14 +1741,14 @@ mod tests {
         let reg = MetricsRegistry::with_series(selectors, 0);
         reg.counter_add_tagged(
             "http_reqs",
-            3,
+            3.0,
             &tags(&[
                 ("name", "http://${}.com"),
                 ("url", "ssh://github.com:grafana/k6"),
             ]),
         );
         for selector in selectors {
-            assert_eq!(reg.counter_get(selector), 3, "{selector}");
+            assert_eq!(reg.counter_get(selector), 3.0, "{selector}");
         }
     }
 
@@ -1793,6 +1762,6 @@ mod tests {
         m.record_dropped_iterations(7);
         m.record_dropped_iterations(0); // no-op, must not add a phantom sample
         m.record_dropped_iterations(3);
-        assert_eq!(m.registry.counter_get("dropped_iterations"), 10);
+        assert_eq!(m.registry.counter_get("dropped_iterations"), 10.0);
     }
 }

@@ -119,7 +119,7 @@ mod tests {
             ("status".to_string(), "200".to_string()),
             ("query".to_string(), "a:1,b:2".to_string()),
         ];
-        reg.counter_add_tagged("http_reqs", 1, &tags);
+        reg.counter_add_tagged("http_reqs", 1.0, &tags);
         reg.trend_add_tagged("http_req_duration", 12.5, &tags);
 
         // Stop + clear registry's sender clone + await writer drain.

@@ -126,9 +126,10 @@ mod tests {
 
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
+            rate_names: Default::default(),
             group_tree: crate::metrics::GroupSnapshot::default(),
             tagged: Default::default(),
-            counters: vec![("http_reqs".to_string(), 100, 10.0)],
+            counters: vec![("http_reqs".to_string(), 100.0, 10.0)],
             gauges: vec![],
             rates: vec![("checks".to_string(), 0.95, 95, 100)],
             trends: vec![(
@@ -171,6 +172,7 @@ mod tests {
 
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
+            rate_names: Default::default(),
             group_tree: crate::metrics::GroupSnapshot::default(),
             tagged: crate::metrics::TaggedSnapshot {
                 counters: vec![(
@@ -182,7 +184,7 @@ mod tests {
                         ]
                         .into(),
                     },
-                    1,
+                    1.0,
                     1.0,
                 )],
                 ..Default::default()

@@ -2117,7 +2117,7 @@ mod tests {
             total, 0,
             "responseCallback:null should skip http_req_failed emission"
         );
-        assert_eq!(metrics.registry.counter_get("http_reqs"), 1);
+        assert_eq!(metrics.registry.counter_get("http_reqs"), 1.0);
     }
 
     /// Transport error → expected_response:false. Status is "0" (sentinel)

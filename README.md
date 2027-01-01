@@ -42,7 +42,7 @@ Expect **6 completed iterations and 6 passing checks**. To compare with Grafana 
 | --- | --- |
 | Workload | Set `iterations` or `duration` explicitly. With neither set, k6-rs can run for ten seconds where k6 runs one iteration. |
 | Script inputs | Pass variables with `-e NAME=value`. k6-rs uses QuickJS and supports a [subset of k6 modules](#modules). |
-| Results | Compare checks, request counts and exit codes. Some [thresholds](https://github.com/huskercane/k6-rs/issues/21) can produce a different verdict. |
+| Results | Compare checks, request counts and exit codes. Percentiles of more than a few distinct values are [approximate](#percentiles), so a threshold right at the limit can differ. |
 | Long runs | Track generator memory alongside delivered requests. Memory use depends on the workload and can [grow with distinct tag values](https://github.com/huskercane/k6-rs/issues/22). |
 
 [Read the comparison](https://huskercane.github.io/k6-rs/comparison/) · [Plan a soak test](https://huskercane.github.io/k6-rs/soak-testing/) · [Read the project blog](https://huskercane.github.io/k6-rs/blog/)
@@ -152,6 +152,12 @@ k6 compatibility is partial. Implementing an API name or accepting a configurati
 
 Additional unsupported CLI options are listed under [Not Yet Supported](#not-yet-supported).
 
+### Percentiles
+
+Grafana k6 keeps every sample. k6-rs counts samples in buckets, so memory does not grow with the length of a run. Percentiles then interpolate as in k6, but on samples rounded toward zero by less than 0.1%. Zero, whole numbers up to 2,048, `min`, `max`, `avg` and `count` are not rounded. Samples may be negative, below a microsecond or arbitrarily large.
+
+Rounding never moves a positive sample past a whole-number limit up to 2,048, only onto it: 200.1 may count as 200. Thresholds like `p(95)<200` and `p(95)>=200` are therefore more exact than `p(95)<=200`. They can differ from k6 only if the percentile falls between two samples on either side of 200.
+
 ### REST control API (k6 v2.0.0)
 
 The server implements these endpoints retained in the [pinned upstream release](https://github.com/grafana/k6/blob/v2.0.0/api/v1/routes.go):
@@ -197,7 +203,7 @@ REST stop returns HTTP 200 and the CLI exits with code 103. Stopping before the 
 
 Live VU scaling and pausing/resuming an already-running standard executor return HTTP 500, as in upstream v2.0.0. A combined resume/scaling request resumes first and then returns the scaling error. `PUT /v1/setup` accepts raw JSON; an empty body clears setup data, while `null` stores explicit JSON null. Lifecycle mutations are serialized; `setupTimeout` and `teardownTimeout` default to 60 seconds. The server closes at the end of the run.
 
-Compatibility limitations: VUs are initialized lazily by this runtime, so `vus-max` reports reserved pool capacity; independent scenarios run concurrently, with `startTime` measured from a shared clock after setup. The execution window includes delayed-start gaps and counts overlapping time once. `vus` aggregates the reserved pools of running scenarios (including ramping/arrival-rate pools), while `vus_max` reports total configured capacity; these are not exact live-VU allocation measurements. Metric values retain the engine's existing HDR percentile approximation and custom-metric/tag limitations. JavaScript exception messages and some malformed-JSON diagnostic text differ from Go. Go runtime diagnostics (`/debug/pprof`, `/debug/vars`, and the process `/metrics` endpoint) are not provided. Lifecycle cancellation interrupts JavaScript and every blocking k6 API, including WebSocket and gRPC.
+Compatibility limitations: VUs are initialized lazily by this runtime, so `vus-max` reports reserved pool capacity; independent scenarios run concurrently, with `startTime` measured from a shared clock after setup. The execution window includes delayed-start gaps and counts overlapping time once. `vus` aggregates the reserved pools of running scenarios (including ramping/arrival-rate pools), while `vus_max` reports total configured capacity; these are not exact live-VU allocation measurements. Percentiles are [approximate](#percentiles). JavaScript exception messages and some malformed-JSON diagnostic text differ from Go. Go runtime diagnostics (`/debug/pprof`, `/debug/vars`, and the process `/metrics` endpoint) are not provided. Lifecycle cancellation interrupts JavaScript and every blocking k6 API, including WebSocket and gRPC.
 
 
 REST validation uses `python3 crates/k6-conformance/tests/rest_api.py --bin <binary>` against both the pinned upstream binary and k6-rs. It covers wire formats, initial resume, lifecycle hooks/timeouts, threshold taint, concurrent commands, ramp-to-zero/reactivation status, and interruption of sleeping and CPU-bound iterations.
@@ -287,7 +293,7 @@ Other settings include `tlsVersion`, `maxRedirects`, `userAgent`, `hosts`, `blac
 - `setup()` / `teardown()` lifecycle with data sharing
 - `handleSummary(data)` for custom summary output
 - Custom metrics: `Trend`, `Counter`, `Rate`, `Gauge`
-- Thresholds with partial tag support. Verify scenario and custom metric selectors.
+- Thresholds on metrics and on tagged submetrics, such as `orders{region:west}`. Custom metrics do not carry the `scenario` and `group` tags yet ([#16](https://github.com/huskercane/k6-rs/issues/16))
 - `check()` and `group()`
 - `fail()`, `randomSeed()`
 - Relative imports via source inlining, with limitations on aliases and module scope

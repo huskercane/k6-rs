@@ -569,7 +569,7 @@ mod tests {
         metrics.record_grpc_request(50.0, &tags);
         metrics.record_grpc_request(75.0, &tags);
 
-        assert_eq!(metrics.registry.counter_get("grpc_reqs"), 2);
+        assert_eq!(metrics.registry.counter_get("grpc_reqs"), 2.0);
 
         let stats = metrics.registry.trend_stats("grpc_req_duration").unwrap();
         assert_eq!(stats.count, 2);

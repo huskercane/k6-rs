@@ -5,6 +5,7 @@ use md5::{Digest, Md5};
 use serde::Serialize;
 
 use crate::metrics::{GroupSnapshot, MetricsSnapshot};
+use crate::selector::MetricSelector;
 use crate::thresholds::ThresholdResults;
 
 /// Summary data object passed to handleSummary().
@@ -107,7 +108,7 @@ pub fn build_summary_data(snapshot: &MetricsSnapshot, duration: Duration) -> Sum
 
     for (name, value, rate) in &snapshot.counters {
         let mut values = HashMap::new();
-        values.insert("count".to_string(), *value as f64);
+        values.insert("count".to_string(), *value);
         values.insert("rate".to_string(), *rate);
         metrics.insert(
             name.clone(),
@@ -230,7 +231,7 @@ pub fn format_summary(
             out.push_str(&format!(
                 "     {name}{dots} {val} {rate_str}/s{mark}\n",
                 dots = dots(name, 33),
-                val = format_data(*value),
+                val = format_data(*value as u64),
                 rate_str = format_data(*rate as u64),
             ));
         }
@@ -283,6 +284,7 @@ pub fn format_summary(
         out.push_str(&format!(
             "     http_reqs{dots} {value:<7} {rate:.6}/s{mark}\n",
             dots = dots("http_reqs", 33),
+            value = format_number(*value),
         ));
     }
 
@@ -310,6 +312,7 @@ pub fn format_summary(
         out.push_str(&format!(
             "     iterations{dots} {value:<7} {rate:.6}/s{mark}\n",
             dots = dots("iterations", 33),
+            value = format_number(*value),
         ));
     }
 
@@ -318,7 +321,7 @@ pub fn format_summary(
         .iter()
         .find(|(n, _, _)| n == "dropped_iterations")
     {
-        if *value > 0 {
+        if *value > 0.0 {
             out.push_str(&format!(
                 "     dropped_iterations{dots} {value}\n",
                 dots = dots("dropped_iterations", 33),
@@ -331,9 +334,9 @@ pub fn format_summary(
         out.push_str(&format!(
             "     {name}{dots} {val} min={min_v} max={max_v}\n",
             dots = dots(name, 33),
-            val = *value as u32,
-            min_v = *min as u32,
-            max_v = *max as u32,
+            val = format_number(*value),
+            min_v = format_number(*min),
+            max_v = format_number(*max),
         ));
     }
 
@@ -394,6 +397,7 @@ pub fn format_summary(
             out.push_str(&format!(
                 "     {name}{dots} {value:<7} {rate:.6}/s{mark}\n",
                 dots = dots(name, 33),
+                value = format_number(*value),
             ));
         }
     }
@@ -410,10 +414,23 @@ fn dots(name: &str, total_width: usize) -> String {
     format!("{:.<width$}: ", "", width = dot_count)
 }
 
+/// Up to six decimals, which hides the rounding errors of sums like 0.1 + 0.2.
+fn format_number(value: f64) -> String {
+    let text = format!("{value:.6}");
+    match text.trim_end_matches('0').trim_end_matches('.') {
+        "-0" => "0".into(),
+        text if value.is_finite() => text.into(),
+        _ => value.to_string(),
+    }
+}
+
 fn format_ms(ms: f64) -> String {
-    if ms < 1.0 {
+    let magnitude = ms.abs();
+    if magnitude > 0.0 && magnitude < 0.001 {
+        format!("{}ns", format_number(ms * 1e6))
+    } else if magnitude < 1.0 {
         format!("{:.0}µs", ms * 1000.0)
-    } else if ms < 1000.0 {
+    } else if magnitude < 1000.0 {
         format!("{:.2}ms", ms)
     } else {
         format!("{:.2}s", ms / 1000.0)
@@ -436,7 +453,9 @@ fn build_threshold_map(thresholds: Option<&ThresholdResults>) -> HashMap<String,
     let mut map = HashMap::new();
     if let Some(results) = thresholds {
         for r in &results.results {
-            let entry = map.entry(r.metric.clone()).or_insert(true);
+            let entry = map
+                .entry(MetricSelector::canonical_name(&r.metric))
+                .or_insert(true);
             if !r.passed {
                 *entry = false;
             }
@@ -466,6 +485,17 @@ mod tests {
     }
 
     #[test]
+    fn small_negative_and_fractional_values_stay_readable() {
+        assert_eq!(format_ms(0.0), "0µs");
+        assert_eq!(format_ms(0.0005), "500ns");
+        assert_eq!(format_ms(-3.0), "-3.00ms");
+        assert_eq!(format_number(0.1 + 0.2), "0.3");
+        assert_eq!(format_number(-2.5), "-2.5");
+        assert_eq!(format_number(1_000_000.0), "1000000");
+        assert_eq!(format_number(f64::INFINITY), "inf");
+    }
+
+    #[test]
     fn format_data_ranges() {
         assert_eq!(format_data(512), "512 B");
         assert_eq!(format_data(1536), "1.5 kB");
@@ -483,12 +513,13 @@ mod tests {
     fn summary_contains_key_metrics() {
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
+            rate_names: Default::default(),
             group_tree: GroupSnapshot::default(),
             tagged: Default::default(),
             counters: vec![
-                ("http_reqs".to_string(), 100, 10.0),
-                ("iterations".to_string(), 50, 5.0),
-                ("data_received".to_string(), 1_048_576, 104857.0),
+                ("http_reqs".to_string(), 100.0, 10.0),
+                ("iterations".to_string(), 50.0, 5.0),
+                ("data_received".to_string(), 1_048_576.0, 104857.0),
             ],
             gauges: vec![("vus".to_string(), 10.0, 1.0, 10.0)],
             rates: vec![
@@ -525,9 +556,10 @@ mod tests {
     fn summary_with_thresholds() {
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
+            rate_names: Default::default(),
             group_tree: GroupSnapshot::default(),
             tagged: Default::default(),
-            counters: vec![("http_reqs".to_string(), 100, 10.0)],
+            counters: vec![("http_reqs".to_string(), 100.0, 10.0)],
             gauges: vec![],
             rates: vec![("http_req_failed".to_string(), 0.02, 2, 100)],
             trends: vec![(
@@ -576,7 +608,7 @@ mod tests {
         let tags = [("method", "GET"), ("name", "get"), ("status", "200")]
             .map(|(k, v)| (k.to_string(), v.to_string()));
         for _ in 0..100 {
-            reg.counter_add_tagged("http_reqs", 1, &tags);
+            reg.counter_add_tagged("http_reqs", 1.0, &tags);
         }
         let summary = build_summary_data(
             &reg.snapshot_with_tagged_series(1.0),
@@ -754,6 +786,7 @@ mod tests {
     fn summary_shows_custom_metrics() {
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
+            rate_names: Default::default(),
             group_tree: GroupSnapshot::default(),
             tagged: Default::default(),
             counters: vec![],

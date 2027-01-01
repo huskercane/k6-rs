@@ -190,7 +190,9 @@ impl Control {
         let snapshot = self.registry.snapshot(self.elapsed().as_secs_f64());
         let observed = crate::summary::build_summary_data(&snapshot, Duration::ZERO).metrics;
         let mut taints = self.taints(&snapshot);
-        taints.retain(|name, _| observed.contains_key(name));
+        taints.retain(|name, _| {
+            observed.contains_key(&crate::selector::MetricSelector::canonical_name(name))
+        });
         *self.tainted_metrics.lock() = taints;
     }
     fn patch(&self, body: &[u8]) -> Result<Value, ApiError> {
@@ -457,8 +459,8 @@ impl Server {
                     observer.initialized_vus.load(Ordering::Relaxed) as f64,
                 );
                 if active > 0 {
-                    observer.registry.counter_add("data_sent", 0);
-                    observer.registry.counter_add("data_received", 0);
+                    observer.registry.counter_add("data_sent", 0.0);
+                    observer.registry.counter_add("data_received", 0.0);
                 }
             }
         });
@@ -784,7 +786,11 @@ mod tests {
         let c = control(false);
         c.registry.check_add("::api", "ok", true);
         c.registry.trend_add("latency", 3.0);
-        c.registry.register_contains("latency", "time");
+        c.registry.register(
+            "latency",
+            crate::output::event_stream::MetricKind::Trend,
+            "time",
+        );
         let snap = c.registry.snapshot(1.0);
         let mut groups = Vec::new();
         flatten_groups(&snap.group_tree, None, &mut groups);

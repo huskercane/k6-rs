@@ -472,7 +472,7 @@ mod tests {
         let registry = MetricsRegistry::new();
         registry.add_event_sink(output.event_sink().unwrap());
         for i in 0..samples {
-            registry.counter_add_tagged("hits", 1, &[("i".into(), i.to_string())]);
+            registry.counter_add_tagged("hits", 1.0, &[("i".into(), i.to_string())]);
         }
         output.stop()?;
         registry.clear_event_sinks();

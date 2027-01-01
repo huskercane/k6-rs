@@ -3,21 +3,23 @@ use std::time::Duration;
 use anyhow::Result;
 use rquickjs::{Ctx, Function};
 
+use crate::host_block::HostBlock;
 use crate::vu_sched::{HostOp, YielderPtr};
 
 /// Register the k6 `sleep(seconds)` function.
 ///
-/// Bridges to `tokio::time::sleep` via `Handle::block_on`.
 /// This blocks the current thread (spawn_blocking) but yields the
 /// tokio runtime so other tasks can proceed.
-pub fn register(ctx: &Ctx<'_>, handle: tokio::runtime::Handle) -> Result<()> {
+pub fn register(ctx: &Ctx<'_>, block: impl Into<HostBlock>) -> Result<()> {
     let globals = ctx.globals();
+    let block = block.into();
 
     globals.set(
         "sleep",
-        Function::new(ctx.clone(), move |seconds: f64| {
-            let dur = Duration::from_secs_f64(seconds);
-            handle.block_on(tokio::time::sleep(dur));
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, seconds: f64| {
+            let dur = Duration::from_secs_f64(seconds.max(0.0));
+            // The timer must be created inside the runtime.
+            block.run(&ctx, async { tokio::time::sleep(dur).await })
         })?,
     )?;
 

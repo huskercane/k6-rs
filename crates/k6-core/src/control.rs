@@ -141,7 +141,8 @@ impl Control {
             .invoke(setup, self.setup_data(), cancel.clone());
         let data = tokio::select! {
             result = &mut call => result?,
-            _ = self.abort.cancelled(), if setup => {
+            // REST stop and Ctrl+C. As in k6, teardown() still runs to its end.
+            _ = self.cancel.cancelled(), if setup => {
                 cancel.cancel();
                 call.await?
             }

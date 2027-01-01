@@ -9,6 +9,7 @@ pub mod coroutine_vu;
 /// executor per `ExecutorType`.
 pub mod pool;
 pub(crate) mod exchange;
+pub mod host_block;
 pub mod http_client;
 pub mod hyper_client;
 mod init_guard;

@@ -193,11 +193,11 @@ curl -s -X PATCH http://127.0.0.1:6565/v1/status \
   -d '{"data":{"type":"status","id":"default","attributes":{"stopped":true}}}'
 ```
 
-REST stop returns HTTP 200 and the CLI exits with code 103. Stopping before the initial resume skips setup and teardown. Once execution has started, stopping during setup still runs teardown. Normal completion and the first Ctrl+C retain their existing graceful shutdown behavior.
+REST stop returns HTTP 200 and the CLI exits with code 103. Stopping before the initial resume skips setup and teardown. Once execution has started, stopping during setup still runs teardown. Normal completion and the first Ctrl+C shut down as they do without the API.
 
 Live VU scaling and pausing/resuming an already-running standard executor return HTTP 500, as in upstream v2.0.0. A combined resume/scaling request resumes first and then returns the scaling error. `PUT /v1/setup` accepts raw JSON; an empty body clears setup data, while `null` stores explicit JSON null. Lifecycle mutations are serialized; `setupTimeout` and `teardownTimeout` default to 60 seconds. The server closes at the end of the run.
 
-Compatibility limitations: VUs are initialized lazily by this runtime, so `vus-max` reports reserved pool capacity; independent scenarios run concurrently, with `startTime` measured from a shared clock after setup. The execution window includes delayed-start gaps and counts overlapping time once. `vus` aggregates the reserved pools of running scenarios (including ramping/arrival-rate pools), while `vus_max` reports total configured capacity; these are not exact live-VU allocation measurements. Metric values retain the engine's existing HDR percentile approximation and custom-metric/tag limitations. JavaScript exception messages and some malformed-JSON diagnostic text differ from Go. Go runtime diagnostics (`/debug/pprof`, `/debug/vars`, and the process `/metrics` endpoint) are not provided. Lifecycle cancellation interrupts JavaScript, HTTP, and sleep; blocking native WebSocket/gRPC lifecycle calls retain their existing timeout behavior.
+Compatibility limitations: VUs are initialized lazily by this runtime, so `vus-max` reports reserved pool capacity; independent scenarios run concurrently, with `startTime` measured from a shared clock after setup. The execution window includes delayed-start gaps and counts overlapping time once. `vus` aggregates the reserved pools of running scenarios (including ramping/arrival-rate pools), while `vus_max` reports total configured capacity; these are not exact live-VU allocation measurements. Metric values retain the engine's existing HDR percentile approximation and custom-metric/tag limitations. JavaScript exception messages and some malformed-JSON diagnostic text differ from Go. Go runtime diagnostics (`/debug/pprof`, `/debug/vars`, and the process `/metrics` endpoint) are not provided. Lifecycle cancellation interrupts JavaScript and every blocking k6 API, including WebSocket and gRPC.
 
 
 REST validation uses `python3 crates/k6-conformance/tests/rest_api.py --bin <binary>` against both the pinned upstream binary and k6-rs. It covers wire formats, initial resume, lifecycle hooks/timeouts, threshold taint, concurrent commands, ramp-to-zero/reactivation status, and interruption of sleeping and CPU-bound iterations.
@@ -261,7 +261,7 @@ Use `--out json=file.json` for a stream of samples. Check the diagnostics sideca
 
 Use `--out influxdb=http://user:password@host:8086/database` to send each sample to an InfluxDB 1.x `/write` endpoint during the test. The database must exist. Batches go out every second, or sooner when they fill up. Connection errors, timeouts and HTTP 408, 429 and 5xx are retried three times. After the test, k6-rs spends up to 30 seconds delivering what is left. Up to 1,048,576 samples can wait in memory; change this with `--out-buffer-size`.
 
-If an output loses data, k6-rs prints how much and why, and exits with code 1. Failed thresholds (99) and aborted runs (103) keep their own codes. The JSON output is an exception: samples it drops because its queue is full are reported as a warning and in the diagnostics sidecar, and do not change the exit code.
+If an output loses data, k6-rs prints how much and why, and exits with code 1. Failed thresholds, hook timeouts, and stopped or interrupted runs keep their own codes. The JSON output is an exception: samples it drops because its queue is full are reported as a warning and in the diagnostics sidecar, and do not change the exit code.
 
 CSV and DuckDB outputs keep at most 1,000 tagged series. Samples past that limit are added up per metric in a series tagged `k6rs_overflow:true`, with a warning at the end. The limit does not affect thresholds, the summary, or the json and influxdb outputs.
 
@@ -293,7 +293,9 @@ Other settings include `tlsVersion`, `maxRedirects`, `userAgent`, `hosts`, `blac
 - Relative imports via source inlining, with limitations on aliases and module scope
 - Exported functions, `const`, `let` and `var`, each starting on its own line (or after an import); other export forms are rejected before the run starts
 - Extension system via `k6/x/` (loads from `extensions/` directory)
-- Ctrl+C graceful shutdown
+- Ctrl+C graceful shutdown: the first press interrupts `setup()`, or stops the VUs and lets `teardown()` finish. The second exits at once
+- `setupTimeout` and `teardownTimeout` (60 seconds by default). As in k6, they include the script's init code but apply only if the script defines the hook. If init code alone exceeds the limit, k6-rs exits 100 or 101, where k6 v2.4.0 exits 255
+- k6 exit codes for a setup timeout (100), a teardown timeout (101) and an interrupted run (105). They take precedence over failed thresholds (99)
 
 ## Example: Long-Duration Soak Test
 
@@ -561,6 +563,17 @@ crates/
 ```
 
 The workspace includes unit tests, JS/runtime integration tests, and upstream conformance scenarios. Run `cargo test --workspace` for the Rust test suite. See [TEST_PARITY.md](TEST_PARITY.md) for conformance commands and coverage notes.
+
+### Dependency checks
+
+CI checks the locked workspace on every pull request, on pushes to `main`, and weekly for newly published advisories. To run the same checks locally, install [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) and run these commands from the repository root.
+
+```sh
+cargo install cargo-deny --locked
+cargo deny --workspace --all-features --locked check
+```
+
+[The policy](deny.toml) checks RustSec advisories, yanked crates, licenses, dependency requirements and sources. Only crates.io is approved for external dependencies. Wildcard requirements fail the check. Duplicate versions produce warnings. Use `cargo tree --workspace --all-features --locked --duplicates` to investigate them.
 
 ### Profiling (CPU flame graphs)
 

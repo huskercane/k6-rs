@@ -12,6 +12,7 @@ use rquickjs::{Ctx, Function, IntoJs, Object, Value};
 
 use k6_core::metrics::BuiltinMetrics;
 
+use crate::host_block::HostBlock;
 use crate::vu_sched::{HostOp, OpDone, YielderPtr};
 
 /// Register WebSocket low-level functions for the k6/ws JS shim.
@@ -29,27 +30,32 @@ use crate::vu_sched::{HostOp, OpDone, YielderPtr};
 pub fn register(
     ctx: &rquickjs::Ctx<'_>,
     handle: tokio::runtime::Handle,
+    block: impl Into<HostBlock>,
     metrics: Option<BuiltinMetrics>,
 ) -> Result<()> {
+    let block = block.into();
     let sessions: Arc<Mutex<HashMap<String, WsSession>>> = Arc::new(Mutex::new(HashMap::new()));
 
     // __ws_open(url, timeout_ms) → session_id
     {
-        let h = handle.clone();
+        let h = handle;
+        let block = block.clone();
         let m = metrics.clone();
         let sess = Arc::clone(&sessions);
         ctx.globals().set(
             "__ws_open",
             Function::new(
                 ctx.clone(),
-                move |url: String, timeout_ms: f64| -> rquickjs::Result<String> {
+                move |ctx: rquickjs::Ctx<'_>,
+                      url: String,
+                      timeout_ms: f64|
+                      -> rquickjs::Result<String> {
                     let m = m.clone();
                     let sess = Arc::clone(&sess);
                     let h2 = h.clone();
 
-                    let result = h.block_on(async {
-                        ws_open_impl(&url, timeout_ms, m.as_ref(), sess, h2).await
-                    });
+                    let result =
+                        block.run(&ctx, ws_open_impl(&url, timeout_ms, m.as_ref(), sess, h2))?;
 
                     match result {
                         Ok(id) => Ok(id),
@@ -132,13 +138,15 @@ pub fn register(
 
     // __ws_recv(session_id, timeout_ms) → native JS event object
     {
-        let h = handle.clone();
         let sess = Arc::clone(&sessions);
         ctx.globals().set(
             "__ws_recv",
             Function::new(
                 ctx.clone(),
-                move |id: String, timeout_ms: f64| -> rquickjs::Result<JsWsEvent> {
+                move |ctx: rquickjs::Ctx<'_>,
+                      id: String,
+                      timeout_ms: f64|
+                      -> rquickjs::Result<JsWsEvent> {
                     let evt_rx = {
                         let sessions = sess.lock().unwrap();
                         match sessions.get(&id) {
@@ -155,10 +163,10 @@ pub fn register(
                         std::time::Duration::from_secs(60)
                     };
 
-                    let result = h.block_on(async {
+                    let result = block.run(&ctx, async {
                         let mut rx = evt_rx.lock().await;
                         tokio::time::timeout(timeout, rx.recv()).await
-                    });
+                    })?;
 
                     match result {
                         Ok(Some(evt)) => Ok(JsWsEvent(evt)),
@@ -430,12 +438,12 @@ async fn ws_connect_coro(url: String, timeout_ms: f64) -> WsOpen {
         Duration::from_secs(60)
     };
 
-    let ws_stream = match tokio::time::timeout(timeout, tokio_tungstenite::connect_async(&url)).await
-    {
-        Ok(Ok((stream, _))) => stream,
-        Ok(Err(e)) => return WsOpen::Err(format!("WebSocket connection failed: {e}")),
-        Err(_) => return WsOpen::Err("WebSocket connection timed out".to_string()),
-    };
+    let ws_stream =
+        match tokio::time::timeout(timeout, tokio_tungstenite::connect_async(&url)).await {
+            Ok(Ok((stream, _))) => stream,
+            Ok(Err(e)) => return WsOpen::Err(format!("WebSocket connection failed: {e}")),
+            Err(_) => return WsOpen::Err("WebSocket connection timed out".to_string()),
+        };
     let connecting_ms = connect_start.elapsed().as_secs_f64() * 1000.0;
 
     let (mut write, mut read) = ws_stream.split();
@@ -519,17 +527,25 @@ pub(crate) fn register_yielding_ws(
                 ctx.clone(),
                 move |url: String, timeout_ms: f64| -> rquickjs::Result<String> {
                     let url_tag = url.clone();
-                    let fut: Pin<Box<dyn Future<Output = Box<dyn Any>>>> =
-                        Box::pin(async move { Box::new(ws_connect_coro(url, timeout_ms).await) as Box<dyn Any> });
+                    let fut: Pin<Box<dyn Future<Output = Box<dyn Any>>>> = Box::pin(async move {
+                        Box::new(ws_connect_coro(url, timeout_ms).await) as Box<dyn Any>
+                    });
                     let open = match yp.await_one(HostOp::Streaming(fut)) {
                         OpDone::Stream(b) => *b.downcast::<WsOpen>().expect("WsOpen"),
                         _ => unreachable!("ws open must resolve as Stream"),
                     };
                     match open {
-                        WsOpen::Ok { id, session, connecting_ms } => {
+                        WsOpen::Ok {
+                            id,
+                            session,
+                            connecting_ms,
+                        } => {
                             // Metric recorded coroutine-side (scheduler stays metrics-free).
                             if let Some(m) = &m {
-                                m.record_ws_connecting(connecting_ms, &[("url".to_string(), url_tag)]);
+                                m.record_ws_connecting(
+                                    connecting_ms,
+                                    &[("url".to_string(), url_tag)],
+                                );
                             }
                             reg.0.borrow_mut().insert(id.clone(), session);
                             Ok(id)
@@ -582,7 +598,11 @@ pub(crate) fn register_yielding_ws(
 
     // __ws_send / __ws_ping / __ws_close: coroutine-side, non-yielding (push a
     // command on cmd_tx). __ws_cleanup: drop the session.
-    for (name, cmd) in [("__ws_send", None), ("__ws_ping", Some(WsCommandKind::Ping)), ("__ws_close", Some(WsCommandKind::Close))] {
+    for (name, cmd) in [
+        ("__ws_send", None),
+        ("__ws_ping", Some(WsCommandKind::Ping)),
+        ("__ws_close", Some(WsCommandKind::Close)),
+    ] {
         let reg = registry.clone();
         if name == "__ws_send" {
             ctx.globals().set(

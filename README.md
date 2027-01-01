@@ -162,11 +162,11 @@ Use `--out json=file.json` for a stream of samples. Check the diagnostics sideca
 
 ### Networking Options
 
-The default Hyper client assigns one source address per VU round-robin from `localIPs` when configured. Each VU keeps up to two idle connections per route and four total. Idle connections expire after 30 seconds. `noVUConnectionReuse` closes idle connections after each iteration. `noConnectionReuse` disables reuse even within an iteration. The optional reqwest backend still uses a shared pool and does not implement `noVUConnectionReuse`.
+The default Hyper client assigns one source address per VU round-robin from `localIPs` when configured. Each VU keeps up to `batchPerHost` idle connections per route (default 6) and `batch` total (default 20). Setting either to zero disables idle retention. These options currently control the pool only. [Batch concurrency is tracked separately](https://github.com/huskercane/k6-rs/issues/28). Idle connections expire after 30 seconds. `noVUConnectionReuse` closes idle connections after each iteration. `noConnectionReuse` disables reuse even within an iteration. The optional reqwest backend still uses a shared pool and does not implement `noVUConnectionReuse`.
 
 Both clients verify TLS certificates by default. Hyper warns when `insecureSkipTLSVerify` disables verification for a run. The optional reqwest backend requires verification and rejects that option at startup.
 
-Hyper pools connections by the original hostname even when several hosts map to one IP. Cross-origin redirects strip authorization and cookie headers. If a reused connection fails before response headers arrive, Hyper can try a fresh connection once for an idempotent request or a request that Hyper confirms was never dispatched. A dispatched POST is never automatically retried after a transport error.
+Hyper pools connections by the original hostname even when several hosts map to one IP. Redirects keep authorization and cookie headers for the original hostname and its subdomains, even when the port or scheme changes. Only send credentials if you trust those destinations, including any HTTP downgrade. Other hosts lose these headers for the rest of the redirect chain. If a reused connection fails before response headers arrive, Hyper can try a fresh connection once for an idempotent request or a request that Hyper confirms was never dispatched. A dispatched POST is never automatically retried after a transport error.
 
 Other settings include `tlsVersion`, `maxRedirects`, `userAgent`, `hosts`, `blacklistIPs`, `blockHostnames`, `httpDebug` and `localIPs`. Set `HTTP_PROXY` or `HTTPS_PROXY` to use a proxy.
 

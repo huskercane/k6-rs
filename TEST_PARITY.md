@@ -25,6 +25,18 @@ Run `cargo test --release --locked -p k6-rs --test http_pool -- --include-ignore
 
 The suite also covers staggered VU completion, overlapping scenarios, idle peer closes and both reuse options. The `profiling/baseline/wire.js` probe used three workload connections with `noVUConnectionReuse` in both Hyper and k6 v2.4.0. The separate [method and redirect differences](https://github.com/huskercane/k6-rs/issues/23) remain.
 
+### Reproducing the pool limits
+
+Build with `cargo build --release --locked -p k6-rs`, then run `node profiling/baseline/pool.cjs` with Grafana k6 on PATH. Optionally pass paths to the binaries to compare as positional arguments. The probe uses a loopback HTTP/1.1 server, 20 iterations per VU, a 1 ms response delay and 2 ms between scheduled VU starts. Without staggering, two k6 comparison runs hit connection resets at 50 VUs. The table shows accepted sockets from one complete staggered comparison on macOS arm64.
+
+| Workload | GETs | cc86aad | Revised pool | k6 v2.4.0 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 VU cycling through five hostnames | 100 | 100 | 5 | 5 |
+| 10 VUs batching six GETs per iteration | 1,200 | 783 | 60 | 60 |
+| 50 VUs batching six GETs per iteration | 6,000 | 4,072 | 300 | 300 |
+
+All three runs delivered every expected GET. The probe also measures concurrency with a separate 20 ms response delay. Over ten batches of six GETs from one VU, the revised pool reached two requests in flight (median 66.5 ms per batch) and k6 reached six (22 ms). See [#28](https://github.com/huskercane/k6-rs/issues/28). Timings and connection counts can vary with scheduling.
+
 ## Current Counts
 
 | Suite | Count | Command |

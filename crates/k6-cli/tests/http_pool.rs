@@ -50,6 +50,9 @@ async fn serve(socket: TcpStream, after_upload: Arc<Notify>) -> Vec<String> {
         if path == "/after" {
             after_upload.notify_one();
         }
+        if path.starts_with("/batch/") {
+            sleep(Duration::from_millis(1)).await;
+        }
         if path == "/hang" {
             // Never respond. The VU's shutdown must close the socket.
             let mut byte = [0];
@@ -87,7 +90,7 @@ async fn run(source: &str, requests: usize, errors: usize) -> Vec<Vec<String>> {
     .unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_k6-rs"));
     cmd.env("K6RS_HTTP_CLIENT", "hyper")
-        .env("NO_PROXY", "127.0.0.1")
+        .env("NO_PROXY", "*")
         .args(["run", "--no-summary", "--summary-export"])
         .arg(&summary)
         .arg(&script)
@@ -192,6 +195,78 @@ export default function() {{ http.get(base + '/a'); http.get(base + '/b'); }}
         if count == 2 {
             assert_eq!(connections, [["/a", "/b"], ["/a", "/b"]]);
         }
+    }
+}
+
+#[tokio::test]
+async fn five_rotating_hosts_reuse_their_connections_with_default_limits() {
+    let connections = run(
+        r#"
+const names = ['a.test', 'b.test', 'c.test', 'd.test', 'e.test'];
+const hosts = Object.fromEntries(names.map(name => [name, '127.0.0.1']));
+export const options = { hosts, iterations: 20, vus: 1 };
+export default function() {
+    for (const name of names) http.get(base.replace('127.0.0.1', name) + '/' + name);
+}
+"#,
+        100,
+        0,
+    )
+    .await;
+    assert_eq!(connections.len(), 5);
+    for requests in connections {
+        assert_eq!(requests.len(), 20);
+        assert!(requests.iter().all(|path| path == &requests[0]));
+    }
+}
+
+#[tokio::test]
+async fn repeated_six_request_batches_keep_at_most_six_sockets_per_vu() {
+    let connections = run(
+        r#"
+export const options = { scenarios: {
+    batch: { executor: 'per-vu-iterations', vus: 10, iterations: 20 }
+} };
+export default function() {
+    http.batch(Array(6).fill(base + '/batch/' + __VU));
+}
+"#,
+        1200,
+        0,
+    )
+    .await;
+    let mut by_vu = std::collections::HashMap::new();
+    for requests in connections {
+        assert!(requests.iter().all(|path| path == &requests[0]));
+        let entry = by_vu.entry(requests[0].clone()).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += requests.len();
+    }
+    assert_eq!(by_vu.len(), 10);
+    for (sockets, requests) in by_vu.values() {
+        assert!(*sockets <= 6, "opened {sockets} sockets");
+        assert_eq!(*requests, 120);
+    }
+}
+
+#[tokio::test]
+async fn idle_pool_honors_script_limits() {
+    for option in ["batch: 1", "batchPerHost: 0"] {
+        let connections = run(
+            &format!(
+                r#"
+export const options = {{ {option}, iterations: 3, vus: 1, hosts: {{'other.test': '127.0.0.1'}} }};
+export default function() {{
+    http.get(base);
+    http.get(base.replace('127.0.0.1', 'other.test'));
+}}
+"#
+            ),
+            6,
+            0,
+        )
+        .await;
+        assert_eq!(connections.len(), 6, "{option}");
     }
 }
 

@@ -157,6 +157,7 @@ struct HyperConfig {
     // Phase 1 — when true, bypass pool acquire/release entirely.
     no_connection_reuse: bool,
     no_vu_connection_reuse: bool,
+    idle_limits: IdleLimits,
 
     // Phase 1 — replaces the hardcoded default user-agent if set.
     user_agent_override: Option<HeaderValue>,
@@ -196,10 +197,14 @@ pub struct HyperHttpClient {
     pool: Arc<Mutex<IdlePool>>,
 }
 
-// Idle limits are independent of the in-flight request budget. A small queue
-// keeps both route and global eviction bounded without retaining empty routes.
-const MAX_IDLE_PER_ROUTE: usize = 2;
-const MAX_IDLE_PER_VU: usize = 4;
+// Retain a full batch when it completes, independently of the scheduler's
+// limit on requests currently in flight.
+#[derive(Clone, Copy)]
+struct IdleLimits {
+    per_route: usize,
+    per_vu: usize,
+}
+
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct IdleConnection {
@@ -230,7 +235,16 @@ impl IdlePool {
         self.entries.remove(index).map(|entry| entry.conn)
     }
 
-    fn put(pool: &Arc<Mutex<Self>>, route: RouteKey, conn: PooledConn, ttl: Duration) {
+    fn put(
+        pool: &Arc<Mutex<Self>>,
+        route: RouteKey,
+        conn: PooledConn,
+        ttl: Duration,
+        limits: IdleLimits,
+    ) {
+        if limits.per_route == 0 || limits.per_vu == 0 {
+            return;
+        }
         let mut idle = pool.lock().unwrap();
         idle.prune();
         let entries = &mut idle.entries;
@@ -239,10 +253,10 @@ impl IdlePool {
             .enumerate()
             .rev()
             .filter(|(_, entry)| entry.route == route)
-            .nth(MAX_IDLE_PER_ROUTE - 1)
+            .nth(limits.per_route - 1)
         {
             entries.remove(index);
-        } else if entries.len() == MAX_IDLE_PER_VU {
+        } else if entries.len() == limits.per_vu {
             entries.pop_front();
         }
         let expires = tokio::time::Instant::now() + ttl;
@@ -333,6 +347,10 @@ impl HyperHttpClient {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             no_connection_reuse: config.no_connection_reuse,
             no_vu_connection_reuse: config.no_vu_connection_reuse,
+            idle_limits: IdleLimits {
+                per_route: config.batch_per_host,
+                per_vu: config.batch,
+            },
             user_agent_override,
             blacklist_ips,
             block_hostnames: config.block_hostnames.clone(),
@@ -626,10 +644,13 @@ async fn send_inner(
 ) -> Result<HttpResponse> {
     let mut current = HyperRequest::from(req);
     let mut redirects_followed = 0;
+    let mut original_host = None;
 
     loop {
         let response = send_once(client, &current, &user_agent).await?;
-        if client.config.max_redirects == 0 || !follow_redirect(&response, &mut current)? {
+        if client.config.max_redirects == 0
+            || !follow_redirect(&response, &mut current, &mut original_host)?
+        {
             return Ok(response);
         }
         if redirects_followed >= client.config.max_redirects {
@@ -829,7 +850,13 @@ async fn send_once(
                 tokio::task::yield_now().await;
             }
             if pooled.sender.is_ready() && !pooled.conn_task.is_finished() {
-                IdlePool::put(&client.pool, route_key, pooled, IDLE_TIMEOUT);
+                IdlePool::put(
+                    &client.pool,
+                    route_key,
+                    pooled,
+                    IDLE_TIMEOUT,
+                    client.config.idle_limits,
+                );
             }
         }
 
@@ -845,7 +872,25 @@ async fn send_once(
     }
 }
 
-fn follow_redirect(response: &HttpResponse, req: &mut HyperRequest) -> Result<bool> {
+fn trusted_redirect_host(original: &url::Host<String>, next: url::Host<&str>) -> bool {
+    match (original, next) {
+        (url::Host::Domain(root), url::Host::Domain(host)) => {
+            host == root
+                || host
+                    .strip_suffix(root.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        }
+        (url::Host::Ipv4(a), url::Host::Ipv4(b)) => *a == b,
+        (url::Host::Ipv6(a), url::Host::Ipv6(b)) => *a == b,
+        _ => false,
+    }
+}
+
+fn follow_redirect(
+    response: &HttpResponse,
+    req: &mut HyperRequest,
+    original_host: &mut Option<url::Host<String>>,
+) -> Result<bool> {
     let status = response.status;
     if !matches!(status, 301 | 302 | 303 | 307 | 308) {
         return Ok(false);
@@ -855,17 +900,21 @@ fn follow_redirect(response: &HttpResponse, req: &mut HyperRequest) -> Result<bo
     };
     let base = url::Url::parse(&req.url).context("parsing redirect base URL")?;
     let next = base.join(location).context("invalid redirect Location")?;
+    // Compare against the initial hostname throughout the chain. Once
+    // removed, credentials cannot reappear on a later hop back to that host.
+    let host = base.host().context("redirect base missing host")?;
+    let original = original_host.get_or_insert_with(|| host.to_owned());
+    let trusted = trusted_redirect_host(original, next.host().context("redirect missing host")?);
     if base.origin() != next.origin() {
         req.headers.retain(|(name, _)| {
-            ![
-                "authorization",
-                "proxy-authorization",
-                "cookie",
-                "cookie2",
-                "host",
-            ]
-            .iter()
-            .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+            if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("proxy-authorization")
+            {
+                return false;
+            }
+            trusted
+                || !["authorization", "cookie", "cookie2", "www-authenticate"]
+                    .iter()
+                    .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
         });
     }
     if matches!(status, 301..=303) && matches!(req.method, HttpMethod::Post) {
@@ -1784,21 +1833,25 @@ mod tests {
 
     #[tokio::test]
     async fn pool_evicts_oldest_per_route_then_oldest_per_vu() {
+        let limits = IdleLimits {
+            per_route: 2,
+            per_vu: 4,
+        };
         let pool = Arc::default();
         let mut peers = VecDeque::new();
-        for _ in 0..=MAX_IDLE_PER_ROUTE {
+        for _ in 0..=limits.per_route {
             let (conn, peer) = idle_connection().await;
             peers.push_back(peer);
-            IdlePool::put(&pool, route(80), conn, IDLE_TIMEOUT);
+            IdlePool::put(&pool, route(80), conn, IDLE_TIMEOUT, limits);
         }
-        assert_eq!(pool.lock().unwrap().entries.len(), MAX_IDLE_PER_ROUTE);
+        assert_eq!(pool.lock().unwrap().entries.len(), limits.per_route);
         assert_closed(peers.pop_front().unwrap()).await;
-        for port in 1..=(MAX_IDLE_PER_VU - MAX_IDLE_PER_ROUTE + 1) {
+        for port in 1..=(limits.per_vu - limits.per_route + 1) {
             let (conn, peer) = idle_connection().await;
             peers.push_back(peer);
-            IdlePool::put(&pool, route(port as u16), conn, IDLE_TIMEOUT);
+            IdlePool::put(&pool, route(port as u16), conn, IDLE_TIMEOUT, limits);
         }
-        assert_eq!(pool.lock().unwrap().entries.len(), MAX_IDLE_PER_VU);
+        assert_eq!(pool.lock().unwrap().entries.len(), limits.per_vu);
         assert_closed(peers.pop_front().unwrap()).await;
         drop(pool);
         for peer in peers {
@@ -1810,7 +1863,16 @@ mod tests {
     async fn idle_socket_expires_even_when_the_vu_sleeps() {
         let pool = Arc::default();
         let (conn, peer) = idle_connection().await;
-        IdlePool::put(&pool, route(80), conn, Duration::from_millis(10));
+        IdlePool::put(
+            &pool,
+            route(80),
+            conn,
+            Duration::from_millis(10),
+            IdleLimits {
+                per_route: 1,
+                per_vu: 1,
+            },
+        );
         assert_closed(peer).await;
         assert!(pool.lock().unwrap().entries.is_empty());
     }
@@ -1882,8 +1944,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn redirect_credentials_follow_the_initial_domain_until_the_first_untrusted_hop() {
+        let mut request = HyperRequest {
+            url: "http://Example.test/start".into(),
+            method: HttpMethod::Get,
+            headers: vec![
+                ("Authorization".into(), "secret".into()),
+                ("Cookie".into(), "key=value".into()),
+            ],
+            body: None,
+        };
+        let mut original = None;
+        for (location, count) in [
+            ("https://example.test/", 2),
+            ("https://a.example.test/", 2),
+            ("https://b.example.test:8080/", 2),
+            ("https://badexample.test/", 0),
+            ("https://example.test/", 0),
+        ] {
+            let response = HttpResponse {
+                status: 302,
+                headers: vec![("location".into(), location.into())],
+                body: ResponseBody::Discarded,
+                timings: Default::default(),
+                url: request.url.clone(),
+                data_sent: 0,
+                data_received: 0,
+            };
+            assert!(follow_redirect(&response, &mut request, &mut original).unwrap());
+            assert_eq!(request.headers.len(), count, "{location}");
+        }
+        let ip = url::Host::parse("127.0.0.1").unwrap();
+        assert!(!trusted_redirect_host(
+            &ip,
+            url::Host::Domain("a.127.0.0.1")
+        ));
+    }
+
     #[tokio::test]
-    async fn redirects_keep_credentials_only_within_the_same_origin() {
+    async fn redirects_keep_credentials_across_ports_but_strip_them_on_another_host() {
         async fn echo(headers: HeaderMap) -> String {
             [
                 "authorization",
@@ -1917,18 +2017,28 @@ mod tests {
                 ),
         )
         .await;
-        let client = HyperHttpClient::new();
-        for (path, expected) in [
+        let mut config = TestConfig::default();
+        config.hosts.insert("other.test".into(), "127.0.0.1".into());
+        let mut client = HyperHttpClient::from_config(&config).unwrap();
+        Arc::get_mut(&mut client.config).unwrap().http_proxy = None;
+        for (url, expected) in [
             (
-                "same",
+                format!("{base}/same"),
                 "authorization,proxy-authorization,cookie,cookie2,x-marker",
             ),
-            ("other", "x-marker"),
+            (
+                format!("{base}/other"),
+                "authorization,cookie,cookie2,x-marker",
+            ),
+            (
+                format!("{base}/other").replace("127.0.0.1", "other.test"),
+                "x-marker",
+            ),
         ] {
             let resp = client
                 .send(HttpRequest {
                     method: HttpMethod::Get,
-                    url: format!("{base}/{path}"),
+                    url,
                     headers: [
                         "AUTHORIZATION",
                         "proxy-Authorization",

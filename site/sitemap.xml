@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://huskercane.github.io/k6-rs/</loc></url>
+  <url><loc>https://huskercane.github.io/k6-rs/getting-started/</loc></url>
+  <url><loc>https://huskercane.github.io/k6-rs/compatibility/</loc></url>
+  <url><loc>https://huskercane.github.io/k6-rs/comparison/</loc></url>
+  <url><loc>https://huskercane.github.io/k6-rs/benchmarks/</loc></url>
+  <url><loc>https://huskercane.github.io/k6-rs/soak-testing/</loc></url>
+  <url><loc>https://huskercane.github.io/k6-rs/blog/</loc></url>
+</urlset>

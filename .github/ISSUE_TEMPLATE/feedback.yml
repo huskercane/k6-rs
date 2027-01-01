@@ -1,0 +1,24 @@
+name: Share your experience
+description: Tell us what worked, where you got stuck, or what would make you try k6-rs again.
+title: "[Feedback] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A few sentences are enough. Please leave out private URLs, credentials, and identifying details.
+  - type: textarea
+    id: experience
+    attributes:
+      label: What did you try, and how did it go?
+      description: Installation experiences, successful runs, and confusing results are all useful.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Version, platform, and installation method
+      placeholder: Apple Silicon, macOS, Homebrew
+  - type: textarea
+    id: next
+    attributes:
+      label: What would make your next run easier?

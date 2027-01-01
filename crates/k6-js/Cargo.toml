@@ -2,6 +2,13 @@
 name = "k6-js"
 version.workspace = true
 edition.workspace = true
+description = "QuickJS runtime and JavaScript APIs for k6-rs load tests"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 k6-core = { workspace = true }

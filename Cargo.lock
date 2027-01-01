@@ -1313,6 +1313,7 @@ dependencies = [
  "hdrhistogram",
  "md-5",
  "parking_lot",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

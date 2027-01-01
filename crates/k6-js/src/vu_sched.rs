@@ -654,6 +654,7 @@ mod tests {
                 Ok(HttpResponse {
                     method: "GET".into(),
                     redirects: Vec::new(),
+                    completed_at: std::time::SystemTime::now(),
                     status: 0,
                     headers: vec![],
                     body: ResponseBody::Buffered(vec![]),

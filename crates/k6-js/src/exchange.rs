@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use hyper::Method;
@@ -137,6 +137,7 @@ impl ExchangeTrace {
     fn finish(&mut self) {
         self.leave(Instant::now());
         self.detach();
+        self.exchange.completed_at = SystemTime::now();
         let timings = &mut self.exchange.timings;
         timings.duration = timings.sending + timings.waiting + timings.receiving;
     }
@@ -163,6 +164,7 @@ impl Trace {
                 url: request.url.clone(),
                 status: 0,
                 timings: Timings::default(),
+                completed_at: SystemTime::now(),
                 data_sent: 0,
                 data_received: 0,
             },
@@ -187,6 +189,7 @@ impl Trace {
                 headers: reply.headers,
                 body: reply.body,
                 timings: current.exchange.timings,
+                completed_at: current.exchange.completed_at,
                 url: current.exchange.url,
                 data_sent: current.exchange.data_sent,
                 data_received: current.exchange.data_received,

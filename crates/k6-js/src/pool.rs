@@ -1131,6 +1131,7 @@ mod tests {
                 Ok(HttpResponse {
                     method: "GET".into(),
                     redirects: Vec::new(),
+                    completed_at: std::time::SystemTime::now(),
                     status: 200,
                     headers: vec![("content-type".into(), "application/json".into())],
                     body: ResponseBody::Buffered(br#"{"ok":true}"#.to_vec()),

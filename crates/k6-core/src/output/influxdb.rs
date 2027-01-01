@@ -74,13 +74,9 @@ impl InfluxDbOutput {
             "the InfluxDB URL takes no options: use http://host:8086/database"
         );
         let decode = |part: &str| -> Result<String> {
-            // A query string decoder would turn `+` into a space.
-            let encoded = part.replace('+', "%2B");
-            let pairs = format!("v={encoded}");
-            Ok(url::form_urlencoded::parse(pairs.as_bytes())
-                .next()
-                .context("invalid InfluxDB URL")?
-                .1
+            let text = percent_encoding::percent_decode_str(part).decode_utf8();
+            Ok(text
+                .context("the InfluxDB URL is not valid UTF-8")?
                 .into_owned())
         };
         let database = decode(url.path().trim_matches('/'))?;
@@ -486,16 +482,23 @@ mod tests {
     #[tokio::test]
     async fn delivers_every_sample_with_credentials() {
         let (address, state) = start(Receiver::default()).await;
-        export(&format!("http://me:p%40ss+1@{address}/my%20db"), 1000, 250)
-            .await
-            .unwrap();
+        export(
+            &format!("http://me:p%40s&s+1@{address}/my%20db&dev"),
+            1000,
+            250,
+        )
+        .await
+        .unwrap();
         let state = state.lock().unwrap();
         assert_eq!(state.accepted.len(), 250);
         assert!(state.requests >= 3, "batches hold at most 100 samples");
-        assert_eq!(state.query["db"], "my db");
+        assert_eq!(state.query["db"], "my db&dev");
         assert_eq!(state.query["precision"], "ns");
-        // me:p@ss+1
-        assert_eq!(state.authorization.as_deref(), Some("Basic bWU6cEBzcysx"));
+        // me:p@s&s+1
+        assert_eq!(
+            state.authorization.as_deref(),
+            Some("Basic bWU6cEBzJnMrMQ==")
+        );
     }
 
     #[tokio::test]

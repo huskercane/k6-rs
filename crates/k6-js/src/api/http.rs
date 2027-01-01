@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::Result;
 use rquickjs::{Array, Atom, Ctx, Function, IntoJs, JsLifetime, Object, Value};
@@ -390,13 +391,7 @@ fn record_exchange(
     if let Some(expected) = expected {
         tags.push(("expected_response".to_string(), expected.to_string()));
     }
-    metrics.record_http_request_tagged_with_failure(
-        &exchange.timings,
-        expected.map(|ok| !ok),
-        &tags,
-    );
-    metrics.record_data_sent(exchange.data_sent);
-    metrics.record_data_received(exchange.data_received);
+    metrics.record_http_exchange(exchange, expected.map(|ok| !ok), &tags);
 }
 
 /// Turn a client `send` result into the `JsHttpResponse` the JS layer sees, and
@@ -423,6 +418,7 @@ pub(crate) fn finish_http_response(
                 url: resp.url,
                 status: resp.status,
                 timings: resp.timings,
+                completed_at: resp.completed_at,
                 data_sent: resp.data_sent,
                 data_received: resp.data_received,
             };
@@ -458,6 +454,7 @@ pub(crate) fn finish_http_response(
                     url: String::new(),
                     status: 0,
                     timings: Timings::default(),
+                    completed_at: SystemTime::now(),
                     data_sent: 0,
                     data_received: 0,
                 }),
@@ -1054,6 +1051,7 @@ mod tests {
             let resp = HttpResponse {
                 method: "GET".into(),
                 redirects: Vec::new(),
+                completed_at: std::time::SystemTime::now(),
                 status: self.status,
                 headers,
                 body: ResponseBody::Buffered(self.body.clone().into_bytes()),
@@ -1079,6 +1077,7 @@ mod tests {
             let resp = HttpResponse {
                 method: "GET".into(),
                 redirects: Vec::new(),
+                completed_at: std::time::SystemTime::now(),
                 status: self.status,
                 headers: vec![("content-type".to_string(), "application/json".to_string())],
                 body: ResponseBody::Buffered(self.body.clone().into_bytes()),
@@ -1133,6 +1132,7 @@ mod tests {
             let resp = HttpResponse {
                 method: "GET".into(),
                 redirects: Vec::new(),
+                completed_at: std::time::SystemTime::now(),
                 status: 200,
                 headers: vec![],
                 body: ResponseBody::Buffered(b"{}".to_vec()),

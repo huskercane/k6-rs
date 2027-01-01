@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 
@@ -127,6 +127,9 @@ pub struct HttpExchange {
     /// Zero if the exchange failed.
     pub status: u16,
     pub timings: Timings,
+    /// When the response was complete or the exchange failed. Samples carry this
+    /// time, because a hop is only recorded after the redirects that follow it.
+    pub completed_at: SystemTime,
     pub data_sent: u64,
     pub data_received: u64,
 }
@@ -166,6 +169,7 @@ pub struct HttpResponse {
     pub headers: Vec<(String, String)>,
     pub body: ResponseBody,
     pub timings: Timings,
+    pub completed_at: SystemTime,
     pub url: String,
     /// Total bytes of the HTTP REQUEST as it appears on the wire:
     /// request line + all request headers + blank line + body. Matches the

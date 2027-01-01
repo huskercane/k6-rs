@@ -601,6 +601,7 @@ mod tests {
                 Ok(HttpResponse {
                     method: "GET".into(),
                     redirects: Vec::new(),
+                    completed_at: std::time::SystemTime::now(),
                     status: 200,
                     headers: vec![
                         ("content-type".into(), "application/json".into()),
@@ -694,6 +695,7 @@ mod tests {
                 Ok(HttpResponse {
                     method: "GET".into(),
                     redirects: Vec::new(),
+                    completed_at: std::time::SystemTime::now(),
                     status: 200,
                     headers: vec![],
                     body: ResponseBody::Buffered(vec![]),
@@ -812,6 +814,7 @@ mod tests {
                     Ok(HttpResponse {
                         method: "GET".into(),
                         redirects: Vec::new(),
+                        completed_at: std::time::SystemTime::now(),
                         status: 200,
                         headers: vec![("content-type".into(), "application/json".into())],
                         body: ResponseBody::Buffered(br#"{"n":7}"#.to_vec()),
@@ -885,6 +888,7 @@ mod tests {
                     Ok(HttpResponse {
                         method: "GET".into(),
                         redirects: Vec::new(),
+                        completed_at: std::time::SystemTime::now(),
                         status: 200,
                         headers: vec![("content-type".into(), "application/json".into())],
                         body: ResponseBody::Buffered(br#"{"n":7}"#.to_vec()),
@@ -1034,6 +1038,7 @@ mod tests {
                     Ok(HttpResponse {
                         method: "GET".into(),
                         redirects: Vec::new(),
+                        completed_at: std::time::SystemTime::now(),
                         status: 200,
                         headers: vec![],
                         body: ResponseBody::Buffered(b"{}".to_vec()),
@@ -1170,6 +1175,7 @@ mod tests {
                     Ok(HttpResponse {
                         method: "GET".into(),
                         redirects: Vec::new(),
+                        completed_at: std::time::SystemTime::now(),
                         status: 200,
                         headers: vec![],
                         body: ResponseBody::Buffered(b"{}".to_vec()),

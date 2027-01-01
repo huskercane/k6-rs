@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use parking_lot::RwLock;
 
 use crate::output::event_stream::{EventSink, MetricKind, SinkEvent};
 use crate::selector::MetricSelector;
+use crate::traits::HttpExchange;
 
 /// Upstream k6 tracks this submetric whether or not a threshold names it (see
 /// `internal/metrics/engine/engine.go`).
@@ -62,8 +64,9 @@ type Families<M> = HashMap<String, Family<M>>;
 struct Family<M> {
     total: M,
     selected: Vec<SelectedSeries<M>>,
-    /// By canonical tag suffix.
-    tagged: HashMap<String, (BTreeMap<String, String>, M)>,
+    /// By full tag set. Not by a string form of it: tag values may contain any
+    /// separator.
+    tagged: HashMap<BTreeMap<String, String>, M>,
     overflow: Option<M>,
 }
 
@@ -93,7 +96,7 @@ impl<M: Aggregate> Family<M> {
             (id(BTreeMap::from([(key.into(), value.into())])), aggregate)
         });
         self.tagged
-            .values()
+            .iter()
             .map(move |(tags, aggregate)| (id(tags.clone()), aggregate))
             .chain(overflow)
     }
@@ -105,22 +108,21 @@ trait Aggregate {
     fn record(&mut self, sample: Self::Sample);
 }
 
-/// The tags of one sample: unsorted, and the last of a repeated key wins.
-struct SampleTags<'a> {
-    pairs: &'a [(String, String)],
-    /// Key of the full tag set, if the registry keeps such series.
-    suffix: Option<String>,
+/// What samples of one measurement have in common.
+#[derive(Default)]
+struct Context<'a> {
+    /// Unsorted, and the last of a repeated key wins.
+    tags: &'a [(String, String)],
+    /// The full tag set, if the registry keeps a series for it.
+    series: Option<BTreeMap<String, String>>,
+    /// When the measurement was made. `None` means now.
+    time: Option<SystemTime>,
 }
 
-impl SampleTags<'_> {
-    const NONE: SampleTags<'static> = SampleTags {
-        pairs: &[],
-        suffix: None,
-    };
-
+impl Context<'_> {
     fn match_selector(&self, selector: &MetricSelector) -> bool {
         selector.tags.iter().all(|(key, value)| {
-            self.pairs
+            self.tags
                 .iter()
                 .rev()
                 .find(|(k, _)| k == key)
@@ -128,8 +130,8 @@ impl SampleTags<'_> {
         })
     }
 
-    fn to_map(&self) -> BTreeMap<String, String> {
-        self.pairs.iter().cloned().collect()
+    fn tag_map(&self) -> BTreeMap<String, String> {
+        self.tags.iter().cloned().collect()
     }
 }
 
@@ -270,58 +272,6 @@ fn group_path_segments(group_path: &str) -> Vec<&str> {
         return Vec::new();
     }
     group_path.split("::").filter(|s| !s.is_empty()).collect()
-}
-
-/// Build the canonical `{k1:v1,...}` tag suffix from a `(k, v)` slice,
-/// byte-for-byte identical to `MetricSelector::canonical()`'s tag portion:
-/// keys alphabetical, duplicate keys resolved last-wins (BTreeMap semantics),
-/// no whitespace. Returns `""` for an empty slice (untagged → bare name).
-///
-/// Hot-path rationale: a single HTTP request records 9 tagged metrics that all
-/// share the *same* tag set. Computing this suffix once and appending each
-/// metric name to it replaces 9× (owned-`BTreeMap` build + `MetricSelector`
-/// clone + `canonical()` format) with one borrowed-map pass, cutting the
-/// per-request allocation churn that dominated the VU thread in profiles.
-fn canonical_tag_suffix(tags: &[(String, String)]) -> String {
-    if tags.is_empty() {
-        return String::new();
-    }
-    // Single-pass build: one Vec for the sort + one output String, instead of a
-    // BTreeMap (node-per-tag) + a Vec<String> (format-per-tag) + join + format.
-    // This is the per-request hot path — a request records 9 tagged metrics off
-    // this one suffix, so trimming its allocation count is a first-order win.
-    //
-    // A STABLE sort by key preserves input order within equal keys, so emitting
-    // only the LAST element of each equal-key run reproduces the original
-    // BTreeMap's last-wins dedup byte-for-byte (locked by
-    // `canonical_key_matches_selector_output`).
-    let mut sorted: Vec<(&str, &str)> =
-        tags.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    sorted.sort_by(|a, b| a.0.cmp(b.0));
-
-    // Pre-size: braces + each `k:v` + separating commas.
-    let cap = 2 + sorted
-        .iter()
-        .map(|(k, v)| k.len() + v.len() + 2)
-        .sum::<usize>();
-    let mut out = String::with_capacity(cap);
-    out.push('{');
-    let mut first = true;
-    for (i, (k, v)) in sorted.iter().enumerate() {
-        // Skip this pair if a later pair shares the key (last-wins).
-        if i + 1 < sorted.len() && sorted[i + 1].0 == *k {
-            continue;
-        }
-        if !first {
-            out.push(',');
-        }
-        out.push_str(k);
-        out.push(':');
-        out.push_str(v);
-        first = false;
-    }
-    out.push('}');
-    out
 }
 
 /// A monotonically increasing counter (e.g., http_reqs, iterations, data_sent).
@@ -680,7 +630,7 @@ impl MetricsRegistry {
     }
 
     /// Hot path: one uncontended rwlock read when no sink is installed.
-    fn emit_to_sinks(&self, kind: MetricKind, name: &str, value: f64, tags: &SampleTags) {
+    fn emit_to_sinks(&self, kind: MetricKind, name: &str, value: f64, context: &Context) {
         let sinks = self.event_sinks.read();
         let Some((last, others)) = sinks.split_last() else {
             return;
@@ -688,9 +638,9 @@ impl MetricsRegistry {
         let event = SinkEvent {
             metric_name: name.to_owned(),
             metric_kind: kind,
-            time: time::OffsetDateTime::now_utc(),
+            time: context.time.unwrap_or_else(SystemTime::now).into(),
             value,
-            tags: tags.to_map(),
+            tags: context.tag_map(),
         };
         for sink in others {
             sink.try_record(event.clone());
@@ -698,12 +648,15 @@ impl MetricsRegistry {
         last.try_record(event);
     }
 
-    fn sample_tags<'a>(&self, pairs: &'a [(String, String)]) -> SampleTags<'a> {
-        SampleTags {
-            pairs,
-            suffix: (self.tagged_series_limit > 0 && !pairs.is_empty())
-                .then(|| canonical_tag_suffix(pairs)),
+    fn tagged<'a>(&self, tags: &'a [(String, String)]) -> Context<'a> {
+        let mut context = Context {
+            tags,
+            ..Default::default()
+        };
+        if self.tagged_series_limit > 0 && !tags.is_empty() {
+            context.series = Some(context.tag_map());
         }
+        context
     }
 
     fn record<M: Aggregate>(
@@ -711,7 +664,7 @@ impl MetricsRegistry {
         families: &Mutex<Families<M>>,
         name: &str,
         sample: M::Sample,
-        tags: &SampleTags,
+        context: &Context,
     ) {
         let mut families = families.lock().unwrap();
         // Look up by &str first: only a metric's first sample pays for an owned key.
@@ -738,15 +691,15 @@ impl MetricsRegistry {
         let family = families.get_mut(name).expect("just inserted");
         family.total.record(sample);
         for series in &mut family.selected {
-            if tags.match_selector(&series.selector) {
+            if context.match_selector(&series.selector) {
                 series.aggregate.get_or_insert_with(M::new).record(sample);
             }
         }
 
-        let Some(suffix) = &tags.suffix else {
+        let Some(series) = &context.series else {
             return;
         };
-        if let Some((_, aggregate)) = family.tagged.get_mut(suffix) {
+        if let Some(aggregate) = family.tagged.get_mut(series) {
             aggregate.record(sample);
             return;
         }
@@ -760,9 +713,7 @@ impl MetricsRegistry {
         if has_room {
             let mut aggregate = M::new();
             aggregate.record(sample);
-            family
-                .tagged
-                .insert(suffix.clone(), (tags.to_map(), aggregate));
+            family.tagged.insert(series.clone(), aggregate);
         } else {
             family.overflow.get_or_insert_with(M::new).record(sample);
             self.overflowed_samples.fetch_add(1, Ordering::Relaxed);
@@ -772,16 +723,16 @@ impl MetricsRegistry {
     // --- Counter operations ---
 
     pub fn counter_add(&self, name: &str, value: u64) {
-        self.record_counter(name, value, &SampleTags::NONE);
+        self.record_counter(name, value, &Context::default());
     }
 
     pub fn counter_add_tagged(&self, name: &str, value: u64, tags: &[(String, String)]) {
-        self.record_counter(name, value, &self.sample_tags(tags));
+        self.record_counter(name, value, &self.tagged(tags));
     }
 
-    fn record_counter(&self, name: &str, value: u64, tags: &SampleTags) {
-        self.record(&self.counters, name, value, tags);
-        self.emit_to_sinks(MetricKind::Counter, name, value as f64, tags);
+    fn record_counter(&self, name: &str, value: u64, context: &Context) {
+        self.record(&self.counters, name, value, context);
+        self.emit_to_sinks(MetricKind::Counter, name, value as f64, context);
     }
 
     /// The count of a metric, or of a submetric declared at construction.
@@ -792,8 +743,8 @@ impl MetricsRegistry {
     // --- Gauge operations ---
 
     pub fn gauge_set(&self, name: &str, value: f64) {
-        self.record(&self.gauges, name, value, &SampleTags::NONE);
-        self.emit_to_sinks(MetricKind::Gauge, name, value, &SampleTags::NONE);
+        self.record(&self.gauges, name, value, &Context::default());
+        self.emit_to_sinks(MetricKind::Gauge, name, value, &Context::default());
     }
 
     pub fn gauge_get(&self, name: &str) -> f64 {
@@ -803,20 +754,20 @@ impl MetricsRegistry {
     // --- Rate operations ---
 
     pub fn rate_add(&self, name: &str, passed: bool) {
-        self.record_rate(name, passed, &SampleTags::NONE);
+        self.record_rate(name, passed, &Context::default());
     }
 
     pub fn rate_add_tagged(&self, name: &str, passed: bool, tags: &[(String, String)]) {
-        self.record_rate(name, passed, &self.sample_tags(tags));
+        self.record_rate(name, passed, &self.tagged(tags));
     }
 
-    fn record_rate(&self, name: &str, passed: bool, tags: &SampleTags) {
-        self.record(&self.rates, name, passed, tags);
+    fn record_rate(&self, name: &str, passed: bool, context: &Context) {
+        self.record(&self.rates, name, passed, context);
         // Wire-format value: 1.0 if the tracked event occurred, 0.0 otherwise.
         // For http_req_failed (where `passed` is actually `failed`), this
         // matches upstream's per-sample emission semantic — each sample
         // contributes one bool to the rate denominator.
-        self.emit_to_sinks(MetricKind::Rate, name, passed as u8 as f64, tags);
+        self.emit_to_sinks(MetricKind::Rate, name, passed as u8 as f64, context);
     }
 
     /// (rate, passes, total) of a metric, or of a submetric declared at
@@ -829,16 +780,16 @@ impl MetricsRegistry {
     // --- Trend operations ---
 
     pub fn trend_add(&self, name: &str, value_ms: f64) {
-        self.record_trend(name, value_ms, &SampleTags::NONE);
+        self.record_trend(name, value_ms, &Context::default());
     }
 
     pub fn trend_add_tagged(&self, name: &str, value_ms: f64, tags: &[(String, String)]) {
-        self.record_trend(name, value_ms, &self.sample_tags(tags));
+        self.record_trend(name, value_ms, &self.tagged(tags));
     }
 
-    fn record_trend(&self, name: &str, value_ms: f64, tags: &SampleTags) {
-        self.record(&self.trends, name, value_ms, tags);
-        self.emit_to_sinks(MetricKind::Trend, name, value_ms, tags);
+    fn record_trend(&self, name: &str, value_ms: f64, context: &Context) {
+        self.record(&self.trends, name, value_ms, context);
+        self.emit_to_sinks(MetricKind::Trend, name, value_ms, context);
     }
 
     /// The statistics of a metric, or of a submetric declared at construction.
@@ -1083,45 +1034,56 @@ impl BuiltinMetrics {
         failed: bool,
         tags: &[(String, String)],
     ) {
-        self.record_http_request_tagged_with_failure(timings, Some(failed), tags);
+        self.record_http_timings(timings, Some(failed), &self.registry.tagged(tags));
     }
 
-    pub fn record_http_request_tagged_with_failure(
+    /// Record a request and its traffic as of the time it completed. `failed` is
+    /// `None` if nothing decides that, and then `http_req_failed` gets no sample.
+    pub fn record_http_exchange(
         &self,
-        timings: &crate::traits::Timings,
+        exchange: &HttpExchange,
         failed: Option<bool>,
         tags: &[(String, String)],
     ) {
-        // All 9 metrics share one tag set, so prepare it only once.
-        let reg = &self.registry;
-        let tags = &reg.sample_tags(tags);
+        let time = Some(exchange.completed_at);
+        let context = Context {
+            time,
+            ..self.registry.tagged(tags)
+        };
+        self.record_http_timings(&exchange.timings, failed, &context);
 
-        reg.record_counter("http_reqs", 1, tags);
+        let untagged = Context {
+            time,
+            ..Default::default()
+        };
+        let reg = &self.registry;
+        reg.record_counter("data_sent", exchange.data_sent, &untagged);
+        reg.record_counter("data_received", exchange.data_received, &untagged);
+    }
+
+    fn record_http_timings(
+        &self,
+        timings: &crate::traits::Timings,
+        failed: Option<bool>,
+        context: &Context,
+    ) {
+        let reg = &self.registry;
+        reg.record_counter("http_reqs", 1, context);
         // Upstream k6 semantic for http_req_failed: record the failure bool
         // directly. `passes` in the summary then = count of failed requests,
         // `fails` = count of non-failed, `rate` = failed/total (the failure
         // rate). Reversing this (recording !failed) inverts the rate and swaps
         // the passes/fails fields in --summary-export, breaking parity.
         if let Some(failed) = failed {
-            reg.record_rate("http_req_failed", failed, tags);
+            reg.record_rate("http_req_failed", failed, context);
         }
-        reg.record_trend("http_req_duration", timings.duration, tags);
-        reg.record_trend("http_req_blocked", timings.blocked, tags);
-        reg.record_trend("http_req_connecting", timings.connecting, tags);
-        reg.record_trend("http_req_tls_handshaking", timings.tls_handshaking, tags);
-        reg.record_trend("http_req_sending", timings.sending, tags);
-        reg.record_trend("http_req_waiting", timings.waiting, tags);
-        reg.record_trend("http_req_receiving", timings.receiving, tags);
-    }
-
-    // --- Network metrics ---
-
-    pub fn record_data_sent(&self, bytes: u64) {
-        self.registry.counter_add("data_sent", bytes);
-    }
-
-    pub fn record_data_received(&self, bytes: u64) {
-        self.registry.counter_add("data_received", bytes);
+        reg.record_trend("http_req_duration", timings.duration, context);
+        reg.record_trend("http_req_blocked", timings.blocked, context);
+        reg.record_trend("http_req_connecting", timings.connecting, context);
+        reg.record_trend("http_req_tls_handshaking", timings.tls_handshaking, context);
+        reg.record_trend("http_req_sending", timings.sending, context);
+        reg.record_trend("http_req_waiting", timings.waiting, context);
+        reg.record_trend("http_req_receiving", timings.receiving, context);
     }
 
     // --- WebSocket metrics ---
@@ -1174,29 +1136,6 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
-    }
-
-    /// Full tag sets must group the same way `MetricSelector` canonicalizes them.
-    #[test]
-    fn canonical_tag_suffix_matches_selector_output() {
-        let cases: &[&[(&str, &str)]] = &[
-            &[],
-            &[("status", "200")],
-            &[("status", "200"), ("method", "GET")], // input not alphabetical
-            &[("z", "1"), ("a", "2"), ("m", "3")],   // reordered
-            &[("k", "v1"), ("k", "v2")],             // duplicate key: last wins
-            &[("b", "1"), ("a", "2"), ("b", "3")], // dup key non-adjacent in input: last wins after sort
-        ];
-        for case in cases {
-            let tags = tags(case);
-            let expected = MetricSelector {
-                name: "m".into(),
-                tags: tags.iter().cloned().collect(),
-            }
-            .canonical();
-            let got = format!("m{}", canonical_tag_suffix(&tags));
-            assert_eq!(got, expected, "canonical drift for input {case:?}");
-        }
     }
 
     #[test]
@@ -1293,6 +1232,30 @@ mod tests {
         assert_eq!(reg.counter_get("hits"), 22);
         assert_eq!(reg.counter_get("hits{id:9}"), 2);
         assert!(reg.snapshot(1.0).tagged.counters.is_empty());
+    }
+
+    #[test]
+    fn tag_values_with_separators_do_not_merge_series() {
+        let reg = MetricsRegistry::with_series([], 10);
+        reg.counter_add_tagged("hits", 1, &tags(&[("a", "1,b:2")]));
+        reg.counter_add_tagged("hits", 1, &tags(&[("a", "1"), ("b", "2")]));
+        // The same tags in another order, and a repeated key, are the same series.
+        reg.counter_add_tagged("hits", 1, &tags(&[("b", "2"), ("a", "1")]));
+        reg.counter_add_tagged("hits", 1, &tags(&[("a", "0"), ("b", "2"), ("a", "1")]));
+        let series: Vec<_> = reg
+            .snapshot_with_tagged_series(1.0)
+            .tagged
+            .counters
+            .into_iter()
+            .map(|(id, count, _)| (id.tags.into_iter().collect::<Vec<_>>(), count))
+            .collect();
+        assert_eq!(
+            series,
+            [
+                (tags(&[("a", "1"), ("b", "2")]), 3),
+                (tags(&[("a", "1,b:2")]), 1),
+            ]
+        );
     }
 
     #[test]

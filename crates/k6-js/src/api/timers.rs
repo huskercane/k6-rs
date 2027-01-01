@@ -4,26 +4,30 @@ use std::time::Duration;
 use anyhow::Result;
 use rquickjs::{Ctx, Function};
 
+use crate::host_block::HostBlock;
+
 /// Register k6/timers functions.
 ///
 /// Provides: setTimeout, clearTimeout, setInterval, clearInterval.
 ///
 /// In k6, timers are synchronous within a VU's execution. setTimeout schedules
 /// a callback that runs after the specified delay. Since each VU is single-threaded
-/// (running in spawn_blocking), std::thread::sleep is the right primitive.
-pub fn register(ctx: &Ctx<'_>) -> Result<()> {
+/// (running in spawn_blocking), blocking it is the right primitive.
+pub fn register(ctx: &Ctx<'_>, block: impl Into<HostBlock>) -> Result<()> {
+    let block = block.into();
     let globals = ctx.globals();
 
     // Shared set of cleared timer IDs
     let cleared: Arc<Mutex<std::collections::HashSet<i32>>> =
         Arc::new(Mutex::new(std::collections::HashSet::new()));
 
-    // __timer_sleep_ms: synchronous thread sleep
+    // __timer_sleep_ms: synchronous sleep
     globals.set(
         "__timer_sleep_ms",
-        Function::new(ctx.clone(), |ms: f64| {
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, ms: f64| {
             let dur = Duration::from_millis(ms.max(0.0) as u64);
-            std::thread::sleep(dur);
+            // The timer must be created inside the runtime.
+            block.run(&ctx, async { tokio::time::sleep(dur).await })
         })?,
     )?;
 
@@ -112,10 +116,14 @@ mod tests {
     use crate::runtime;
 
     fn with_ctx(f: impl FnOnce(&Ctx<'_>)) {
+        let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         let qjs_rt = runtime::create_runtime().unwrap();
         let ctx = runtime::create_context(&qjs_rt).unwrap();
         ctx.with(|ctx| {
-            register(&ctx).unwrap();
+            register(&ctx, tokio_rt.handle().clone()).unwrap();
             f(&ctx);
         });
     }

@@ -193,7 +193,7 @@ curl -s -X PATCH http://127.0.0.1:6565/v1/status \
   -d '{"data":{"type":"status","id":"default","attributes":{"stopped":true}}}'
 ```
 
-REST stop returns HTTP 200 and the CLI exits with code 103. Stopping before the initial resume skips setup and teardown. Once execution has started, stopping during setup still runs teardown. Normal completion and the first Ctrl+C retain their existing graceful shutdown behavior.
+REST stop returns HTTP 200 and the CLI exits with code 103. Stopping before the initial resume skips setup and teardown. Once execution has started, stopping during setup still runs teardown. Normal completion and the first Ctrl+C shut down as they do without the API.
 
 Live VU scaling and pausing/resuming an already-running standard executor return HTTP 500, as in upstream v2.0.0. A combined resume/scaling request resumes first and then returns the scaling error. `PUT /v1/setup` accepts raw JSON; an empty body clears setup data, while `null` stores explicit JSON null. Lifecycle mutations are serialized; `setupTimeout` and `teardownTimeout` default to 60 seconds. The server closes at the end of the run.
 
@@ -287,7 +287,9 @@ Other settings include `tlsVersion`, `maxRedirects`, `userAgent`, `hosts`, `blac
 - Relative imports via source inlining, with limitations on aliases and module scope
 - Exported functions, `const`, `let` and `var`, each starting on its own line (or after an import); other export forms are rejected before the run starts
 - Extension system via `k6/x/` (loads from `extensions/` directory)
-- Ctrl+C graceful shutdown
+- Ctrl+C graceful shutdown: the first press interrupts `setup()`, or stops the VUs and lets `teardown()` finish. The second exits at once
+- `setupTimeout` and `teardownTimeout` (60 seconds by default)
+- k6 exit codes for a setup timeout (100), a teardown timeout (101) and an interrupted run (105). They take precedence over failed thresholds (99)
 
 ## Example: Long-Duration Soak Test
 

@@ -11,6 +11,7 @@ use rquickjs::{Ctx, Function, IntoJs, Object, Value};
 
 use k6_core::metrics::BuiltinMetrics;
 
+use crate::host_block::HostBlock;
 use crate::vu_sched::{HostOp, OpDone, YielderPtr};
 
 /// gRPC response data that converts directly into a native JS object via `IntoJs`.
@@ -161,25 +162,29 @@ fn serde_json_to_js<'js>(ctx: &Ctx<'js>, val: &serde_json::Value) -> rquickjs::R
 /// Also provides status codes: `grpc.StatusOK`, `grpc.StatusCancelled`, etc.
 pub fn register(
     ctx: &Ctx<'_>,
-    handle: tokio::runtime::Handle,
+    block: impl Into<HostBlock>,
     metrics: Option<BuiltinMetrics>,
 ) -> Result<()> {
+    let block = block.into();
     let connections: Arc<Mutex<HashMap<String, GrpcConnection>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
     // __grpc_connect(address, params_json) → connection_id
     {
-        let h = handle.clone();
+        let block = block.clone();
         let conns = Arc::clone(&connections);
         ctx.globals().set(
             "__grpc_connect",
             Function::new(
                 ctx.clone(),
-                move |address: String, params_json: String| -> rquickjs::Result<String> {
+                move |ctx: Ctx<'_>,
+                      address: String,
+                      params_json: String|
+                      -> rquickjs::Result<String> {
                     let conns = Arc::clone(&conns);
 
                     let result =
-                        h.block_on(async { grpc_connect_impl(&address, &params_json, conns).await });
+                        block.run(&ctx, grpc_connect_impl(&address, &params_json, conns))?;
 
                     match result {
                         Ok(id) => Ok(id),
@@ -196,14 +201,15 @@ pub fn register(
 
     // __grpc_invoke(conn_id, method, request_json, metadata_json) → native JS object
     {
-        let h = handle.clone();
+        let block = block.clone();
         let m = metrics.clone();
         let conns = Arc::clone(&connections);
         ctx.globals().set(
             "__grpc_invoke",
             Function::new(
                 ctx.clone(),
-                move |conn_id: String,
+                move |ctx: Ctx<'_>,
+                      conn_id: String,
                       method: String,
                       request_json: String,
                       metadata_json: String|
@@ -211,7 +217,7 @@ pub fn register(
                     let conns = Arc::clone(&conns);
                     let m = m.clone();
 
-                    let result = h.block_on(async {
+                    let result = block.run(&ctx, async {
                         grpc_invoke_impl(
                             &conn_id,
                             &method,
@@ -221,7 +227,7 @@ pub fn register(
                             m.as_ref(),
                         )
                         .await
-                    });
+                    })?;
 
                     match result {
                         Ok(resp) => Ok(resp),

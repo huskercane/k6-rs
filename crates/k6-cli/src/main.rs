@@ -9,14 +9,21 @@ use tokio_util::sync::CancellationToken;
 
 use k6_core::backpressure::Backpressure;
 use k6_core::config::{self, ExecutorType, TestConfig};
+use k6_core::control::Lifecycle;
 use k6_core::executor::arrival::ArrivalCurve;
 use k6_core::executor::vu_ramp::VuRampSchedule;
 use k6_core::metrics::BuiltinMetrics;
 use k6_js::coroutine_vu::{BatchLimits, InitFailure, VuSpec};
 use k6_js::http_client::ReqwestHttpClient;
 use k6_js::hyper_client::{AnyHttpClient, HyperHttpClient};
+use k6_js::lifecycle::{HookTimeout, JsLifecycle};
 use k6_js::pool;
 use k6_js::vu::{self, QuickJsVu};
+
+// Exit codes of k6.
+const EXIT_SETUP_TIMEOUT: i32 = 100;
+const EXIT_TEARDOWN_TIMEOUT: i32 = 101;
+const EXIT_INTERRUPTED: i32 = 105;
 
 // Serialize aggregate gauge updates so concurrent starts/stops cannot publish
 // stale totals. The guard also releases a scenario's contribution on errors.
@@ -228,7 +235,10 @@ struct CliOverrides {
 }
 
 fn main() -> Result<()> {
-    let result = build_runtime()?.block_on(async_main());
+    let runtime = build_runtime()?;
+    let result = runtime.block_on(async_main());
+    // Do not wait for a lifecycle hook that is stuck in native code.
+    runtime.shutdown_background();
     if let Err(error) = &result
         && error.downcast_ref::<config::UnknownExecutor>().is_some()
     {
@@ -485,11 +495,15 @@ async fn run_test(
         k6_core::console::ConsoleWriter::start(console_file).context("starting console writer")?;
     let console_output = Some(console_writer.sink());
 
-    // Set up Ctrl+C handler — first press stops gracefully, second force-kills
+    // Set up Ctrl+C handler — first press stops gracefully, second force-kills.
+    // `interrupted` tells it apart from the other reasons to cancel the run.
+    let interrupted = CancellationToken::new();
+    let interrupted_clone = interrupted.clone();
     let cancel_clone = cancel.clone();
     tokio::spawn(async move {
         tokio::signal::ctrl_c().await.ok();
         eprintln!("\nInterrupted — stopping gracefully (press Ctrl+C again to force)...");
+        interrupted_clone.cancel();
         cancel_clone.cancel();
 
         // Second Ctrl+C: force exit
@@ -498,26 +512,28 @@ async fn run_test(
         std::process::exit(130);
     });
 
+    // setup() and teardown(), whether the run or a REST request calls them.
+    let lifecycle = Arc::new(JsLifecycle {
+        setup_timeout: test_config.setup_timeout,
+        teardown_timeout: test_config.teardown_timeout,
+        spec: VuSpec {
+            script: raw_script.clone(),
+            script_dir: script_dir.clone(),
+            env: env_vars.clone(),
+            console: console_output.clone(),
+            batch_limits: BatchLimits::from(&test_config),
+            ..Default::default()
+        },
+        client: client.clone(),
+        metrics: metrics.clone(),
+    });
+
     let control = if cli.address.is_some() || cli.paused {
         let (name, scenario) = test_config
             .scenarios
             .iter()
             .min_by_key(|(name, _)| *name)
             .context("no scenarios configured")?;
-        let lifecycle = Arc::new(k6_js::lifecycle::JsLifecycle {
-            setup_timeout: test_config.setup_timeout,
-            teardown_timeout: test_config.teardown_timeout,
-            spec: VuSpec {
-                script: raw_script.clone(),
-                script_dir: script_dir.clone(),
-                env: env_vars.clone(),
-                console: console_output.clone(),
-                batch_limits: BatchLimits::from(&test_config),
-                ..Default::default()
-            },
-            client: client.clone(),
-            metrics: metrics.clone(),
-        });
         Some(k6_core::control::Control::new(
             cli.paused,
             max_vus,
@@ -530,7 +546,7 @@ async fn run_test(
                 test_config.thresholds.clone()
             },
             cancel.clone(),
-            lifecycle,
+            lifecycle.clone(),
         ))
     } else {
         None
@@ -552,51 +568,40 @@ async fn run_test(
 
     let test_start = std::time::Instant::now();
 
-    // setup(), teardown() and handleSummary() each run once, in their own context.
-    // Its sleep, HTTP, WebSocket and gRPC calls block on the runtime, which panics
-    // on a thread that is driving it, as this one is. Create and use the context
-    // only inside `block_in_place`.
-    let hook_vu = |metrics: BuiltinMetrics| {
-        QuickJsVu::new_full_with_console(
-            0,
-            &script,
-            &env_vars,
-            handle.clone(),
-            Arc::clone(&client),
-            Backpressure::new(1),
-            Some(metrics),
-            script_dir.clone(),
-            console_output.clone(),
-            BatchLimits::from(&test_config),
-        )
-    };
+    // Why a hook did not finish. The run is then still reported, as in k6.
+    let mut hook_failure = None;
+    let mut setup_finished = true;
 
     // Run setup() if the script defines it (unless --no-setup)
     let setup_data = if !started || cli.no_setup {
         control.as_ref().and_then(|c| c.setup_data())
-    } else if let Some(control) = &control {
-        control.phase(6);
-        match control.hook(true).await {
+    } else {
+        let result = match &control {
+            Some(control) => {
+                control.phase(6);
+                control.hook(true).await
+            }
+            None => lifecycle.invoke(true, None, cancel.child_token()).await,
+        };
+        match result {
             Ok(data) => data,
-            Err(_) if control.stopped() => None,
+            Err(_) if control.as_ref().is_some_and(|c| c.stopped()) => None,
+            Err(error) if error.is::<HookTimeout>() || interrupted.is_cancelled() => {
+                setup_finished = false;
+                // No scenario starts on a cancelled run.
+                cancel.cancel();
+                if error.is::<HookTimeout>() {
+                    eprintln!("  error: {error}");
+                    hook_failure = Some(EXIT_SETUP_TIMEOUT);
+                }
+                None
+            }
             Err(error) => return Err(error),
         }
-    } else {
-        tokio::task::block_in_place(|| {
-            let mut setup_vu = hook_vu(metrics.clone())?;
-            if setup_vu.has_setup() {
-                eprintln!("  running setup()...");
-                setup_vu.run_setup()
-            } else {
-                Ok(None)
-            }
-        })?
     };
 
-    // VUs are now built inside the coroutine executors (k6_js::pool) from a
-    // per-scenario VuSpec; the sync create_vus helper is gone. setup()/teardown()
-    // still run on the one-off sync QuickJsVu below (they run once, not per-VU) —
-    // retired with the rest of the sync path at #6.
+    // VUs are built inside the coroutine executors (k6_js::pool) from a
+    // per-scenario VuSpec. setup() and teardown() run once, in their own context.
 
     // All scenario delays and threshold rates share this post-setup clock.
     let execution_start = std::time::Instant::now();
@@ -950,31 +955,25 @@ async fn run_test(
         Some(anyhow::anyhow!("initializing a VU: {message}"))
     });
 
-    // Run teardown() if the script defines it (unless --no-teardown)
-    let teardown = if started
-        && !cli.no_teardown
-        && let Some(control) = &control
-    {
+    // Run teardown() if the script defines it, unless --no-teardown is set
+    // or setup() did not finish. Ctrl+C does not interrupt it, as in k6: it cleans up
+    // what the run created, within teardownTimeout. A second Ctrl+C still exits.
+    let teardown = if !started || cli.no_teardown || !setup_finished {
+        Ok(None)
+    } else if let Some(control) = &control {
         control.phase(8);
-        control.hook(false).await.map(|_| ())
-    } else if started && !cli.no_teardown {
-        tokio::task::block_in_place(|| {
-            let mut teardown_vu = hook_vu(metrics.clone())?;
-            if teardown_vu.has_teardown() {
-                eprintln!("  running teardown()...");
-                if let Some(ref data) = setup_data {
-                    teardown_vu.set_setup_data(data)?;
-                }
-                teardown_vu.run_teardown()?;
-            }
-            anyhow::Ok(())
-        })
+        control.hook(false).await
     } else {
-        Ok(())
+        lifecycle
+            .invoke(false, setup_data.clone(), CancellationToken::new())
+            .await
     };
     if let Err(error) = teardown {
         if run_error.is_some() {
             eprintln!("  warning: teardown() failed too: {error:#}");
+        } else if error.is::<HookTimeout>() {
+            eprintln!("  error: {error}");
+            hook_failure = Some(EXIT_TEARDOWN_TIMEOUT);
         } else {
             run_error = Some(error);
         }
@@ -1037,10 +1036,23 @@ async fn run_test(
     if !cli.no_summary {
         // Try handleSummary() if defined, else use default summary
         let mut used_handle_summary = false;
+        // Its sleep, HTTP, WebSocket and gRPC calls block on the runtime, which
+        // panics on a thread that is driving it, as this one is.
         tokio::task::block_in_place(|| {
             // The run is already measured. Keep what the report itself does out of
             // the outputs, which still receive samples from the run's registry.
-            let mut summary_vu = hook_vu(BuiltinMetrics::new())?;
+            let mut summary_vu = QuickJsVu::new_full_with_console(
+                0,
+                &script,
+                &env_vars,
+                handle.clone(),
+                Arc::clone(&client),
+                Backpressure::new(1),
+                Some(BuiltinMetrics::new()),
+                script_dir.clone(),
+                console_output.clone(),
+                BatchLimits::from(&test_config),
+            )?;
             if summary_vu.has_handle_summary() {
                 let summary_data = k6_core::summary::build_summary_data(
                     &snapshot,
@@ -1096,6 +1108,14 @@ async fn run_test(
     }
     if control.as_ref().is_some_and(|c| c.stopped()) {
         std::process::exit(103);
+    }
+    // These take precedence over failed thresholds: the run is incomplete.
+    if interrupted.is_cancelled() {
+        eprintln!("  error: the run was interrupted");
+        std::process::exit(EXIT_INTERRUPTED);
+    }
+    if let Some(code) = hook_failure {
+        std::process::exit(code);
     }
 
     // Exit with code 99 if thresholds failed (same as k6)

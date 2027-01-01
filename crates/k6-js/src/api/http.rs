@@ -7,6 +7,7 @@ use k6_core::backpressure::Backpressure;
 use k6_core::metrics::BuiltinMetrics;
 use k6_core::traits::{HttpClient, HttpMethod, HttpRequest, HttpResponse, ResponseBody, Timings};
 
+use crate::host_block::HostBlock;
 use crate::vu_sched::{
     AsyncMeta, BatchLimits, HostOp, OpDone, Shared, YielderPtr, run_batch_to_end,
 };
@@ -181,19 +182,20 @@ pub(crate) fn classify_error(err: &anyhow::Error) -> u32 {
 
 /// Register the k6 `http` object with get/post methods.
 ///
-/// HTTP requests bridge through `Handle::block_on` to the async `HttpClient`, so
-/// the script must not run on a thread that is driving the runtime.
+/// HTTP requests block the thread until the async `HttpClient` answers, so the
+/// script must not run on a thread that is driving the runtime. To interrupt them,
+/// `client` must observe the token of `block`.
 /// The backpressure semaphore is acquired before sending, except by `http.batch`,
 /// which has its own limits.
 pub fn register<C: HttpClient + 'static>(
     ctx: &Ctx<'_>,
-    handle: tokio::runtime::Handle,
+    block: impl Into<HostBlock>,
     client: Arc<C>,
     backpressure: Backpressure,
 ) -> Result<()> {
     register_with_metrics(
         ctx,
-        handle,
+        block,
         client,
         backpressure,
         None,
@@ -204,15 +206,16 @@ pub fn register<C: HttpClient + 'static>(
 /// Register HTTP with optional metrics collection.
 pub fn register_with_metrics<C: HttpClient + 'static>(
     ctx: &Ctx<'_>,
-    handle: tokio::runtime::Handle,
+    block: impl Into<HostBlock>,
     client: Arc<C>,
     backpressure: Backpressure,
     metrics: Option<BuiltinMetrics>,
     batch_limits: BatchLimits,
 ) -> Result<()> {
+    let block = block.into();
     // Register the low-level Rust function for HTTP requests
     {
-        let handle = handle.clone();
+        let block = block.clone();
         let client = Arc::clone(&client);
         let bp = backpressure.clone();
         let metrics = metrics.clone();
@@ -239,26 +242,37 @@ pub fn register_with_metrics<C: HttpClient + 'static>(
                     let response_callback = parse_response_callback(&response_callback_val);
                     let req = build_http_request(&method, url, &body, &headers_val, timeout_ms);
 
-                    let result = handle.block_on(async {
+                    let result = block.run_to_end(async {
                         let _permit = bp.acquire().await;
                         client.send(req).await
                     });
 
-                    Ok(finish_http_response(
+                    let response = finish_http_response(
                         result,
                         &method,
                         user_tags,
                         &response_callback,
                         metrics.as_ref(),
-                    ))
+                    );
+                    block.check(body.ctx())?;
+                    Ok(response)
                 },
             )?,
         )?;
     }
 
-    register_http_batch(ctx, metrics, move |requests| {
-        handle.block_on(run_batch_to_end(requests, batch_limits, &client))
-    })?;
+    let batch_block = block.clone();
+    let batch = http_batch(metrics, move |requests| {
+        batch_block.run_to_end(run_batch_to_end(requests, batch_limits, &client))
+    });
+    ctx.globals().set(
+        "__http_batch",
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, prepped: Array<'_>| {
+            let responses = batch(prepped)?;
+            block.check(&ctx)?;
+            Ok::<_, rquickjs::Error>(responses)
+        })?,
+    )?;
 
     // JS wrapper with cookie jar and response helpers
     register_http_object(ctx)?;
@@ -266,62 +280,47 @@ pub fn register_with_metrics<C: HttpClient + 'static>(
     Ok(())
 }
 
-/// Register the native `__http_batch` behind `http.batch`. It takes an array of
-/// prepped request tuples and returns the raw responses in input order (the JS
-/// wrapper applies `__wrap_response`).
+/// The native `__http_batch` behind `http.batch`. It takes an array of prepped
+/// request tuples and returns the raw responses in input order (the JS wrapper
+/// applies `__wrap_response`).
 ///
-/// `run` waits for the whole batch and returns the results in input order. It is
-/// the only difference between a coroutine VU, which yields, and a lifecycle hook,
-/// which blocks its thread.
-fn register_http_batch(
-    ctx: &Ctx<'_>,
+/// `run` waits for the whole batch and returns the results in input order. A
+/// coroutine VU yields in it, and a lifecycle hook blocks its thread.
+fn http_batch(
     metrics: Option<BuiltinMetrics>,
-    run: impl Fn(Vec<HttpRequest>) -> Vec<Result<HttpResponse>> + 'static,
-) -> Result<()> {
-    ctx.globals().set(
-        "__http_batch",
-        Function::new(
-            ctx.clone(),
-            move |prepped: Array<'_>| -> rquickjs::Result<Vec<JsHttpResponse>> {
-                // Read the JS Values into owned data before `run`: none may be held
-                // across a coroutine suspension.
-                let mut requests = Vec::with_capacity(prepped.len());
-                let mut metas = Vec::with_capacity(prepped.len());
-                for i in 0..prepped.len() {
-                    let t: Array = prepped.get(i)?;
-                    let method: String = t.get(0)?;
-                    let url: String = t.get(1)?;
-                    let body: Value = t.get(2)?;
-                    let headers: Value = t.get(3)?;
-                    let timeout_ms: f64 = t.get(4)?;
-                    let tags: Value = t.get(5)?;
-                    let callback: Value = t.get(6)?;
-                    requests.push(build_http_request(
-                        &method, url, &body, &headers, timeout_ms,
-                    ));
-                    metas.push((
-                        method,
-                        object_entries_to_pairs(&tags),
-                        parse_response_callback(&callback),
-                    ));
-                }
-                Ok(run(requests)
-                    .into_iter()
-                    .zip(metas)
-                    .map(|(result, (method, user_tags, callback))| {
-                        finish_http_response(
-                            result,
-                            &method,
-                            user_tags,
-                            &callback,
-                            metrics.as_ref(),
-                        )
-                    })
-                    .collect())
-            },
-        )?,
-    )?;
-    Ok(())
+    run: impl Fn(Vec<HttpRequest>) -> Vec<Result<HttpResponse>>,
+) -> impl Fn(Array<'_>) -> rquickjs::Result<Vec<JsHttpResponse>> {
+    move |prepped| {
+        // Read the JS Values into owned data before `run`: none may be held
+        // across a coroutine suspension.
+        let mut requests = Vec::with_capacity(prepped.len());
+        let mut metas = Vec::with_capacity(prepped.len());
+        for i in 0..prepped.len() {
+            let t: Array = prepped.get(i)?;
+            let method: String = t.get(0)?;
+            let url: String = t.get(1)?;
+            let body: Value = t.get(2)?;
+            let headers: Value = t.get(3)?;
+            let timeout_ms: f64 = t.get(4)?;
+            let tags: Value = t.get(5)?;
+            let callback: Value = t.get(6)?;
+            requests.push(build_http_request(
+                &method, url, &body, &headers, timeout_ms,
+            ));
+            metas.push((
+                method,
+                object_entries_to_pairs(&tags),
+                parse_response_callback(&callback),
+            ));
+        }
+        Ok(run(requests)
+            .into_iter()
+            .zip(metas)
+            .map(|(result, (method, user_tags, callback))| {
+                finish_http_response(result, &method, user_tags, &callback, metrics.as_ref())
+            })
+            .collect())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -806,7 +805,13 @@ pub(crate) fn register_yielding_http(
                     };
                     // Metrics recorded here, after resume — coroutine-side, no
                     // borrow across the await. Reuses the sync CG-3 mapping.
-                    finish_http_response(result, &method, user_tags, &response_callback, metrics.as_ref())
+                    finish_http_response(
+                        result,
+                        &method,
+                        user_tags,
+                        &response_callback,
+                        metrics.as_ref(),
+                    )
                 },
             )?,
         )?;
@@ -840,9 +845,13 @@ pub(crate) fn register_yielding_http(
     )?;
 
     // http.batch: YIELD the coroutine until every request is done.
-    register_http_batch(ctx, metrics, move |requests| {
+    let batch = http_batch(metrics, move |requests| {
         yp.await_all(requests, batch_limits)
-    })?;
+    });
+    ctx.globals().set(
+        "__http_batch",
+        Function::new(ctx.clone(), move |prepped: Array<'_>| batch(prepped))?,
+    )?;
 
     register_http_object(ctx)?;
 
@@ -2212,7 +2221,10 @@ mod tests {
                     "#,
                     )
                     .unwrap();
-                assert!(ok, "cached-atom response construction drifted between requests");
+                assert!(
+                    ok,
+                    "cached-atom response construction drifted between requests"
+                );
             });
         })
         .await

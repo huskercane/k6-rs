@@ -664,9 +664,9 @@ mod tests {
         metrics.record_ws_msg_received(&tags);
         metrics.record_ws_ping(2.5, &tags);
 
-        assert_eq!(metrics.registry.counter_get("ws_sessions"), 1);
-        assert_eq!(metrics.registry.counter_get("ws_msgs_sent"), 2);
-        assert_eq!(metrics.registry.counter_get("ws_msgs_received"), 1);
+        assert_eq!(metrics.registry.counter_get("ws_sessions"), 1.0);
+        assert_eq!(metrics.registry.counter_get("ws_msgs_sent"), 2.0);
+        assert_eq!(metrics.registry.counter_get("ws_msgs_received"), 1.0);
 
         let connecting = metrics.registry.trend_stats("ws_connecting").unwrap();
         assert!((connecting.avg - 15.5).abs() < 0.1);

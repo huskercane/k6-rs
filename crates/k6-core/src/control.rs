@@ -1,6 +1,7 @@
 //! k6 v2.0.0 REST control surface. No JavaScript or executor implementation lives here.
 use crate::{
     metrics::{GroupSnapshot, MetricsRegistry},
+    selector::MetricSelector,
     thresholds::Threshold,
 };
 use axum::{
@@ -172,10 +173,12 @@ impl Control {
             "running":e.started.is_some() && e.ended.is_none(),"tainted":tainted
         }}})
     }
+    /// By canonical name, as in snapshots.
     fn taints(&self, snapshot: &crate::metrics::MetricsSnapshot) -> HashMap<String, bool> {
         let mut taints = HashMap::new();
         for result in crate::thresholds::evaluate(&self.thresholds, snapshot).results {
-            *taints.entry(result.metric).or_insert(false) |= !result.passed;
+            let metric = MetricSelector::canonical_name(&result.metric);
+            *taints.entry(metric).or_insert(false) |= !result.passed;
         }
         taints
     }
@@ -457,8 +460,8 @@ impl Server {
                     observer.initialized_vus.load(Ordering::Relaxed) as f64,
                 );
                 if active > 0 {
-                    observer.registry.counter_add("data_sent", 0);
-                    observer.registry.counter_add("data_received", 0);
+                    observer.registry.counter_add("data_sent", 0.0);
+                    observer.registry.counter_add("data_received", 0.0);
                 }
             }
         });
@@ -692,13 +695,20 @@ mod tests {
         }
     }
     fn control(paused: bool) -> Arc<Control> {
+        control_with(paused, Arc::new(MetricsRegistry::new()), HashMap::new())
+    }
+    fn control_with(
+        paused: bool,
+        registry: Arc<MetricsRegistry>,
+        thresholds: HashMap<String, Vec<Threshold>>,
+    ) -> Arc<Control> {
         Control::new(
             paused,
             10,
             "constant-vus".into(),
             "default".into(),
-            Arc::new(MetricsRegistry::new()),
-            HashMap::new(),
+            registry,
+            thresholds,
             CancellationToken::new(),
             Arc::new(Hooks),
         )
@@ -784,7 +794,11 @@ mod tests {
         let c = control(false);
         c.registry.check_add("::api", "ok", true);
         c.registry.trend_add("latency", 3.0);
-        c.registry.register_contains("latency", "time");
+        c.registry.register(
+            "latency",
+            crate::output::event_stream::MetricKind::Trend,
+            "time",
+        );
         let snap = c.registry.snapshot(1.0);
         let mut groups = Vec::new();
         flatten_groups(&snap.group_tree, None, &mut groups);
@@ -796,5 +810,34 @@ mod tests {
         assert_eq!(m["attributes"]["contains"], "time");
         assert!(m["attributes"]["sample"].get("count").is_none());
         assert_eq!(m["attributes"]["sample"]["avg"], 3.0);
+    }
+
+    #[test]
+    fn a_failing_submetric_is_tainted_however_its_selector_is_written() {
+        let failing = Threshold::from_expression("count<1");
+        let passing = Threshold::from_expression("count>0");
+        let selectors = [r#"orders{region:"west"}"#, "orders{ region : west }"];
+        let registry = Arc::new(MetricsRegistry::with_series(selectors, 0));
+        registry.counter_add_tagged("orders", 1.0, &[("region".into(), "west".into())]);
+        // Both keys name one submetric, so either failing taints it.
+        for (first, second) in [(&failing, &passing), (&passing, &failing)] {
+            let thresholds = HashMap::from([
+                (selectors[0].to_owned(), vec![first.clone()]),
+                (selectors[1].to_owned(), vec![second.clone()]),
+            ]);
+            let control = control_with(false, registry.clone(), thresholds);
+            control.update_taints();
+            let metrics = metric_resources(
+                &registry.snapshot(1.0),
+                &control.tainted_metrics.lock(),
+                &registry,
+            );
+            let tainted = |id: &str| {
+                let metric = metrics.iter().find(|m| m["id"] == id).unwrap();
+                metric["attributes"]["tainted"].clone()
+            };
+            assert_eq!(tainted("orders{region:west}"), true);
+            assert_eq!(tainted("orders"), Value::Null);
+        }
     }
 }

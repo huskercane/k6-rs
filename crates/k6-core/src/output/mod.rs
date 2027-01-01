@@ -42,7 +42,7 @@ pub enum MetricType {
 #[serde(untagged)]
 pub enum MetricValue {
     Counter {
-        count: u64,
+        count: f64,
         rate: f64,
     },
     Gauge {
@@ -181,7 +181,7 @@ pub fn snapshot_to_samples(snapshot: &MetricsSnapshot, elapsed_secs: f64) -> Vec
     };
     let tagged = &snapshot.tagged;
 
-    let counter = |count: &u64, rate: &f64| MetricValue::Counter {
+    let counter = |count: &f64, rate: &f64| MetricValue::Counter {
         count: *count,
         rate: *rate,
     };
@@ -278,7 +278,7 @@ mod tests {
         let registry = crate::metrics::MetricsRegistry::with_series(["hits{a:1}"], 10);
         let tags =
             [("a", "1"), ("url", "http://x/?q={1,2}")].map(|(k, v)| (k.to_string(), v.to_string()));
-        registry.counter_add_tagged("hits", 3, &tags);
+        registry.counter_add_tagged("hits", 3.0, &tags);
         let samples = snapshot_to_samples(&registry.snapshot_with_tagged_series(1.0), 1.0);
         let tag_sets: Vec<_> = samples.iter().map(|s| s.tags.clone()).collect();
         assert_eq!(tag_sets, [Default::default(), tags.into_iter().collect()]);
@@ -309,9 +309,10 @@ mod tests {
 
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
+            rate_names: Default::default(),
             group_tree: crate::metrics::GroupSnapshot::default(),
             tagged: Default::default(),
-            counters: vec![("http_reqs".to_string(), 100, 10.0)],
+            counters: vec![("http_reqs".to_string(), 100.0, 10.0)],
             gauges: vec![("vus".to_string(), 5.0, 1.0, 10.0)],
             rates: vec![("checks".to_string(), 0.95, 95, 100)],
             trends: vec![(

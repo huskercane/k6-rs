@@ -1267,10 +1267,11 @@ mod tests {
 
         // (c) The three lanes agree: the executor's own tally, the coroutine-side
         // `iterations` counter, and `http_reqs` (one GET per iteration) are equal.
-        let iterations_metric = metrics.registry.counter_get("iterations");
+        let iterations_metric = metrics.registry.counter_get("iterations") as u64;
         let http_reqs = metrics
             .registry
-            .counter_get("http_reqs{expected_response:true,method:GET,status:200}");
+            .counter_get("http_reqs{expected_response:true,method:GET,status:200}")
+            as u64;
         assert_eq!(
             iterations_metric, summary.iterations_completed,
             "iterations metric (coroutine lane) must equal the executor tally"
@@ -1320,10 +1321,11 @@ mod tests {
             Duration::from_secs(5),
         );
 
-        let iterations_metric = metrics.registry.counter_get("iterations");
+        let iterations_metric = metrics.registry.counter_get("iterations") as u64;
         let http_reqs = metrics
             .registry
-            .counter_get("http_reqs{expected_response:true,method:GET,status:200}");
+            .counter_get("http_reqs{expected_response:true,method:GET,status:200}")
+            as u64;
 
         assert!(
             summary.iterations_completed > 0,

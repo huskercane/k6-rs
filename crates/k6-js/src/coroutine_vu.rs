@@ -20,7 +20,7 @@ use k6_core::metrics::BuiltinMetrics;
 
 use crate::api::http::register_yielding_http;
 use crate::runtime::{self, VU_MAX_STACK};
-use crate::init_network::InitNetworkBlock;
+use crate::init_guard::InitGuard;
 use crate::vu::{evaluate_script, prepare_script_with_dir};
 pub use crate::vu_sched::BatchLimits;
 use crate::vu_sched::{OpDone, Resume, Shared, VuCoroutine, Yield, YielderPtr};
@@ -275,19 +275,17 @@ pub(crate) fn build_coroutine_vu_spec(
             )
             .expect("driver globals");
         });
-        let network = ctx
-            .with(|ctx| InitNetworkBlock::install(&ctx))
-            .expect("block network during init");
+        let guard = InitGuard::install(&ctx).expect("supervise init code");
         let evaluated = ctx.with(|ctx| evaluate_script(&ctx, &prepared));
-        if let Err(error) = network.settle(&ctx, evaluated) {
+        if let Err(error) = guard.settle(&ctx, evaluated) {
             // The hard stop interrupts init code too, which is not a failure.
             if !hard_token.is_cancelled() {
                 spec.init_failure.report(&error);
             }
             return;
         }
+        guard.lift(&ctx).expect("allow network after init");
         ctx.with(|ctx| {
-            network.lift(&ctx).expect("allow network after init");
             let _ = ctx.globals().set("__open_init_only", false);
             // Resolve the exec function ONCE (after the script defines it) so the
             // per-iteration body is a fixed string (no re-parse). Falls back to the

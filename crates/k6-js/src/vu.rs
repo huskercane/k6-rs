@@ -9,7 +9,7 @@ use k6_core::backpressure::Backpressure;
 use k6_core::metrics::BuiltinMetrics;
 use k6_core::traits::HttpClient;
 
-use crate::init_network::InitNetworkBlock;
+use crate::init_guard::InitGuard;
 use crate::runtime;
 use crate::vu_sched::BatchLimits;
 
@@ -197,7 +197,7 @@ impl QuickJsVu {
         batch_limits: BatchLimits,
         control: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<Self> {
-        let (vu, network) = Self::initialize(
+        let (vu, guard) = Self::initialize(
             vu_id,
             script,
             env,
@@ -210,12 +210,10 @@ impl QuickJsVu {
             batch_limits,
             control,
         )?;
-        vu.ctx.with(|ctx| {
-            network.lift(&ctx)?;
-            // Init is done, so disable open() too.
-            ctx.globals().set("__open_init_only", false)?;
-            anyhow::Ok(())
-        })?;
+        guard.lift(&vu.ctx)?;
+        // Init is done, so disable open() too.
+        vu.ctx
+            .with(|ctx| ctx.globals().set("__open_init_only", false))?;
         Ok(vu)
     }
 
@@ -232,7 +230,7 @@ impl QuickJsVu {
         script_dir: Option<PathBuf>,
         handle: tokio::runtime::Handle,
     ) -> Result<serde_json::Value> {
-        let (vu, network) = Self::initialize(
+        let (vu, guard) = Self::initialize(
             0,
             script,
             env,
@@ -247,7 +245,7 @@ impl QuickJsVu {
             None,
         )?;
         // Reading the options can run getters, which are still init code.
-        network.settle(&vu.ctx, vu.options())
+        guard.settle(&vu.ctx, vu.options())
     }
 
     /// Run the script's init code. The network is still blocked on return.
@@ -264,7 +262,7 @@ impl QuickJsVu {
         console_output: Option<k6_core::console::ConsoleSink>,
         batch_limits: BatchLimits,
         control: Option<tokio_util::sync::CancellationToken>,
-    ) -> Result<(Self, InitNetworkBlock)> {
+    ) -> Result<(Self, InitGuard)> {
         let hook_cancel = control.clone();
         let rt = runtime::create_runtime()?;
         if let Some(control) = control.clone() {
@@ -272,7 +270,7 @@ impl QuickJsVu {
         }
         let ctx = runtime::create_context(&rt)?;
 
-        let network = ctx.with(|ctx| {
+        ctx.with(|ctx| {
             let globals = ctx.globals();
             globals.set("__VU", vu_id).context("failed to set __VU")?;
             globals
@@ -340,10 +338,11 @@ impl QuickJsVu {
                 crate::api::metrics::register(&ctx, m.registry.clone())?;
             }
 
-            InitNetworkBlock::install(&ctx)
+            Ok::<_, anyhow::Error>(())
         })?;
+        let guard = InitGuard::install(&ctx)?;
         let evaluated = ctx.with(|ctx| evaluate_script(&ctx, script));
-        network.settle(&ctx, evaluated)?;
+        guard.settle(&ctx, evaluated)?;
 
         let vu = Self {
             hook_cancel,
@@ -353,7 +352,7 @@ impl QuickJsVu {
             metrics,
             exec_fn: None,
         };
-        Ok((vu, network))
+        Ok((vu, guard))
     }
 
     /// The options the script exports, as they are once init code has finished.

@@ -361,3 +361,56 @@ fn allows_network_access_and_files_after_init() {
     assert!(output.status.success(), "{stderr}");
     assert_eq!(requests, 2 + 4 * 3, "{stderr}");
 }
+
+#[test]
+fn rejects_errors_init_code_does_not_handle() {
+    for (init, error) in [
+        (
+            "queueMicrotask(() => { throw new Error('first'); });
+             queueMicrotask(() => { throw new Error('second'); });",
+            "uncaught error in init code: Error: first",
+        ),
+        (
+            "Promise.resolve().then(() => { throw new Error('later'); });",
+            "unhandled promise rejection in init code: Error: later",
+        ),
+        (
+            "(async () => { await null; throw 'text'; })();",
+            "unhandled promise rejection in init code: text",
+        ),
+    ] {
+        // In every context, and then only in a VU.
+        for condition in ["true", "__VU > 0"] {
+            let (output, _) = run(
+                &format!(
+                    "export const options = {{ vus: 2, iterations: 4 }};
+                     if ({condition}) {{ {init} }}
+                     export default function () {{}}"
+                ),
+                &[],
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{init}: {stderr}");
+            assert!(stderr.contains(error), "{init}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn accepts_rejections_that_are_handled_or_happen_after_init() {
+    let (output, requests) = run(
+        "import http from 'k6/http';
+         Promise.reject(new Error('handled')).catch(() => {});
+         const late = Promise.reject(new Error('handled later'));
+         Promise.resolve().then(() => late.catch(() => {}));
+         export const options = { vus: 1, iterations: 3 };
+         export default function () {
+             Promise.reject(new Error('in an iteration'));
+             http.get('URL');
+         }",
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(requests, 3, "{stderr}");
+}

@@ -10,7 +10,7 @@ pub mod coroutine_vu;
 pub mod pool;
 pub mod http_client;
 pub mod hyper_client;
-mod init_network;
+mod init_guard;
 pub mod runtime;
 pub mod vu;
 

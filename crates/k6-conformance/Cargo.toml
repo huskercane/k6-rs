@@ -2,6 +2,10 @@
 name = "k6-conformance"
 version.workspace = true
 edition.workspace = true
+description = "Conformance tests comparing k6-rs with Grafana k6"
+license.workspace = true
+repository.workspace = true
+publish = false
 default-run = "k6-conformance"
 
 [[bin]]
@@ -21,7 +25,7 @@ serde_json = { workspace = true }
 clap = { workspace = true }
 toml = "1.1.8"
 tempfile = "3"
-k6-core = { path = "../k6-core" }
+k6-core = { workspace = true }
 
 [dev-dependencies]
 reqwest = { workspace = true }

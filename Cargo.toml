@@ -3,13 +3,18 @@ members = ["crates/k6-core", "crates/k6-js", "crates/k6-cli", "crates/k6-conform
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
-license = "AGPL-3.0"
+license = "AGPL-3.0-only"
+repository = "https://github.com/huskercane/k6-rs"
+homepage = "https://huskercane.github.io/k6-rs/"
+readme = "README.md"
+keywords = ["k6", "load-testing", "performance-testing", "soak-testing", "javascript"]
+categories = ["development-tools::testing"]
 
 [workspace.dependencies]
-k6-core = { path = "crates/k6-core" }
-k6-js = { path = "crates/k6-js" }
+k6-core = { path = "crates/k6-core", version = "0.6.0" }
+k6-js = { path = "crates/k6-js", version = "0.6.0" }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }

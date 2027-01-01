@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "k6-conformance"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1303,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "k6-core"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1321,7 +1321,7 @@ dependencies = [
 
 [[package]]
 name = "k6-js"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1366,7 +1366,7 @@ dependencies = [
 
 [[package]]
 name = "k6-rs"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",

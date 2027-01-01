@@ -554,6 +554,17 @@ crates/
 
 The workspace includes unit tests, JS/runtime integration tests, and upstream conformance scenarios. Run `cargo test --workspace` for the Rust test suite. See [TEST_PARITY.md](TEST_PARITY.md) for conformance commands and coverage notes.
 
+### Dependency checks
+
+CI checks the locked workspace on every pull request, on pushes to `main`, and weekly for newly published advisories. To run the same checks locally, install [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) and run these commands from the repository root.
+
+```sh
+cargo install cargo-deny --locked
+cargo deny --workspace --all-features --locked check
+```
+
+[The policy](deny.toml) checks RustSec advisories, yanked crates, licenses, dependency requirements and sources. Only crates.io is approved for external dependencies. Wildcard requirements fail the check. Duplicate versions produce warnings. Use `cargo tree --workspace --all-features --locked --duplicates` to investigate them.
+
 ### Profiling (CPU flame graphs)
 
 > **The `http_bridge` Criterion bench no longer exists** — it benchmarked the

@@ -1,0 +1,34 @@
+[advisories]
+# Check RustSec without advisory exemptions.
+ignore = []
+yanked = "deny"
+
+[licenses]
+# A dual-licensed dependency needs one acceptable license option.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+# Scope the project's own license to its four packages.
+exceptions = [
+    { crate = "k6-core", allow = ["AGPL-3.0-only"] },
+    { crate = "k6-js", allow = ["AGPL-3.0-only"] },
+    { crate = "k6-rs", allow = ["AGPL-3.0-only"] },
+    { crate = "k6-conformance", allow = ["AGPL-3.0-only"] },
+]
+
+[bans]
+# Transitive dependencies currently require several major versions.
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

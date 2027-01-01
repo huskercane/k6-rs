@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>k6-rs vs Grafana k6 · Choosing a load tester | k6-rs</title>
+  <meta name="description" content="Compare the Rust k6-rs engine and Grafana k6 on a shared JavaScript workload, including compatibility, success counts, timing, and threshold behavior.">
+  <link rel="canonical" href="https://huskercane.github.io/k6-rs/comparison/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://huskercane.github.io/k6-rs/comparison/">
+  <meta property="og:title" content="k6-rs vs Grafana k6 · Choosing a load tester | k6-rs">
+  <meta property="og:description" content="Compare the Rust k6-rs engine and Grafana k6 on a shared JavaScript workload, including compatibility, success counts, timing, and threshold behavior.">
+  <meta name="theme-color" content="#f7f8f3">
+  <link rel="icon" href="../mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../style.css">
+  <script src="../copy.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="wrap">
+      <a class="brand" href="../" aria-label="k6-rs home"><img src="../mark.svg" width="32" height="32" alt="">k6-rs</a>
+      <nav aria-label="Documentation">
+        <a href="../getting-started/">Get started</a>
+        <a href="../compatibility/">Compatibility</a>
+        <a href="../comparison/" aria-current="page">Compare</a>
+        <a href="../benchmarks/">Benchmarks</a>
+        <a href="../soak-testing/">Soak testing</a>
+        <a href="../blog/">Field notes</a>
+      </nav>
+      <a class="github" href="https://github.com/huskercane/k6-rs">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+  <main id="main" class="guide">
+    <div class="intro">
+      <p class="eyebrow">Side by side</p>
+      <h1>k6-rs vs Grafana k6</h1>
+      <p class="lead">Both tools can run a small JavaScript test. Before switching a workload, check that each runner sends the same requests and reaches the same verdict.</p>
+    </div>
+    <div class="layout">
+      <aside class="toc" aria-label="On this page">
+        <p class="eyebrow">On this page</p>
+        <a href="#choice">Where each fits</a>
+        <a href="#paired">Run a paired test</a>
+        <a href="#http">Move to HTTP</a>
+        <a href="#result">Interpret a mismatch</a>
+        <a class="report-link" href="https://github.com/huskercane/k6-rs/issues/new/choose">Report a difference ↗</a>
+      </aside>
+      <article class="prose">
+        <h2 id="choice">Where each fits</h2>
+        <p>Use <a href="https://grafana.com/docs/k6/">Grafana k6</a> as the reference for existing k6 tests. Try k6-rs alongside it if you are exploring a Rust runtime, investigating load generator memory or testing the compatibility of a small HTTP script.</p>
+        <table>
+<thead><tr><th scope="col">Decision</th><th scope="col">Grafana k6</th><th scope="col">k6-rs</th></tr></thead>
+<tbody>
+<tr><th scope="row">Script support</th><td>Reference k6 modules and options</td><td>Subset implemented on QuickJS</td></tr>
+<tr><th scope="row">Workload</th><td>Reference for the requested schedule</td><td>Six executors, with some differences in defaults and execution metadata</td></tr>
+<tr><th scope="row">CI use</th><td>Keep your validated checks and thresholds</td><td>Verify each threshold and exit code before gating a build</td></tr>
+<tr><th scope="row">Memory</th><td>Measure with your script and data</td><td>Lower or higher depending on the workload and tag values</td></tr>
+</tbody></table>
+        <p>The <a href="../compatibility/">compatibility guide</a> lists specific gaps and the <a href="../benchmarks/">benchmark report</a> shows both favorable and unfavorable results.</p>
+        <h2 id="paired">Run a paired test</h2>
+        <p>Install both CLIs. Start with the unmodified <a href="../getting-started/#script">offline quickstart</a> so that network conditions cannot explain any differences. Run the commands separately and save each summary.</p>
+        <pre><code>k6 run --summary-export k6.json quickstart.js
+k6-rs run --summary-export rust.json quickstart.js</code></pre>
+        <p>Look for six completed iterations, six passing checks and a successful exit from both programs. Compare the numbers directly. Summary formatting and field names can differ.</p>
+        <h2 id="http">Move to HTTP</h2>
+        <p>Use the <a href="../getting-started/#http">local server example</a> and repeat with <code>local.js</code>. Then port a single request from your own script to a target you control.</p>
+        <ol>
+<li>Set explicit VU and iteration counts. Use the same script, URL and environment values for both tools.</li>
+<li>Check server logs for the received method, path and number of arrivals. Record failed responses and dropped iterations separately.</li>
+<li>Compare checks, threshold outcomes and process exit codes. Only then compare CPU, peak memory and duration.</li>
+</ol>
+        <h2 id="result">Interpret a mismatch</h2>
+        <p>A request can reach the server even if the client never receives the response. If counts differ, keep an independent server log and reduce the workload until the first difference is repeatable.</p>
+        <p>Send a <a href="https://github.com/huskercane/k6-rs/issues/new/choose">sanitized reproducer</a> with both versions and the observed counts. For help interpreting your results, start a <a href="https://github.com/huskercane/k6-rs/discussions">discussion</a>.</p>
+        <p class="next"><a href="../compatibility/">Review known compatibility gaps →</a></p>
+      </article>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap">
+      <p><strong>k6-rs</strong> · An independent Rust project with partial k6 support.</p>
+      <a href="https://github.com/huskercane/k6-rs/issues/new/choose">Give feedback</a>
+      <a href="https://github.com/huskercane/k6-rs/discussions">Discussions</a>
+      <a href="https://github.com/huskercane/k6-rs/releases">Releases</a>
+    </div>
+  </footer>
+</body>
+</html>

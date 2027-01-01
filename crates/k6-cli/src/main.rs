@@ -13,6 +13,7 @@ use k6_core::control::Lifecycle;
 use k6_core::executor::arrival::ArrivalCurve;
 use k6_core::executor::vu_ramp::VuRampSchedule;
 use k6_core::metrics::BuiltinMetrics;
+use k6_core::thresholds::InvalidThreshold;
 use k6_js::coroutine_vu::{BatchLimits, InitFailure, VuSpec};
 use k6_js::http_client::ReqwestHttpClient;
 use k6_js::hyper_client::{AnyHttpClient, HyperHttpClient};
@@ -23,6 +24,7 @@ use k6_js::vu::{self, QuickJsVu};
 // Exit codes of k6.
 const EXIT_SETUP_TIMEOUT: i32 = 100;
 const EXIT_TEARDOWN_TIMEOUT: i32 = 101;
+const EXIT_INVALID_CONFIG: i32 = 104;
 const EXIT_INTERRUPTED: i32 = 105;
 
 // Serialize aggregate gauge updates so concurrent starts/stops cannot publish
@@ -240,11 +242,10 @@ fn main() -> Result<()> {
     // Do not wait for a lifecycle hook that is stuck in native code.
     runtime.shutdown_background();
     if let Err(error) = &result
-        && error.downcast_ref::<config::UnknownExecutor>().is_some()
+        && (error.is::<config::UnknownExecutor>() || error.is::<InvalidThreshold>())
     {
         eprintln!("Error: {error:#}");
-        // k6 v2.0.0: InvalidConfig during script initialization.
-        std::process::exit(104);
+        std::process::exit(EXIT_INVALID_CONFIG);
     }
     result
 }
@@ -385,7 +386,7 @@ async fn run_test(
     };
 
     // Extract options from the script by evaluating it in a temporary context.
-    let script_options = tokio::task::block_in_place(|| {
+    let (script_options, metric_kinds) = tokio::task::block_in_place(|| {
         QuickJsVu::exported_options(
             &script,
             &env_vars,
@@ -423,6 +424,10 @@ async fn run_test(
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
 
     apply_cli_overrides(&mut test_config, &cli, &run_tags)?;
+
+    if !cli.no_thresholds {
+        k6_core::thresholds::validate(&test_config.thresholds, &metric_kinds)?;
+    }
 
     // Run static analysis
     let max_vus: u32 = test_config

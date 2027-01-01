@@ -3,6 +3,7 @@ pub mod config;
 pub mod console;
 pub mod control;
 pub mod executor;
+mod go_float;
 pub mod histogram;
 pub mod metrics;
 pub mod output;

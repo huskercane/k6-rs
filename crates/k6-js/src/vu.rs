@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -8,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use k6_core::backpressure::Backpressure;
 use k6_core::metrics::BuiltinMetrics;
+use k6_core::output::event_stream::MetricKind;
 use k6_core::traits::HttpClient;
 
 use crate::host_block::{HostBlock, Interrupt};
@@ -224,7 +226,7 @@ impl QuickJsVu {
     }
 
     /// Run the script's init code with the full k6 API but no network access, and
-    /// return the options it exports. Any init error is returned: options that were
+    /// return the options it exports, with the metrics that exist after init. Any init error is returned: options that were
     /// not reached would otherwise be replaced by the default load.
     ///
     /// `script` must be transformed by `prepare_script_with_dir()`. As with
@@ -235,7 +237,8 @@ impl QuickJsVu {
         env: &[(String, String)],
         script_dir: Option<PathBuf>,
         handle: tokio::runtime::Handle,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<(serde_json::Value, HashMap<String, MetricKind>)> {
+        let metrics = BuiltinMetrics::new();
         let (vu, guard) = Self::initialize(
             0,
             script,
@@ -243,7 +246,7 @@ impl QuickJsVu {
             handle,
             Arc::new(NoClient),
             Backpressure::new(1),
-            Some(BuiltinMetrics::new()),
+            Some(metrics.clone()),
             script_dir,
             // Init code runs again in every other context, and those do print.
             Some(k6_core::console::ConsoleSink::discard()),
@@ -251,7 +254,8 @@ impl QuickJsVu {
             None,
         )?;
         // Reading the options can run getters, which are still init code.
-        guard.settle(&vu.ctx, vu.options())
+        let options = guard.settle(&vu.ctx, vu.options())?;
+        Ok((options, metrics.registry.kinds()))
     }
 
     /// Run the script's init code. The network is still blocked on return.

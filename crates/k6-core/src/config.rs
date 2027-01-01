@@ -245,7 +245,7 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
         let unit_start = i;
         while i < bytes.len() {
             let c = s[i..].chars().next().unwrap();
-            if c.is_ascii_alphabetic() || c == 'µ' {
+            if c.is_ascii_alphabetic() || matches!(c, '\u{b5}' | '\u{3bc}') {
                 i += c.len_utf8();
             } else {
                 break;
@@ -258,7 +258,8 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
 
         let nanos = match unit {
             "ns" => number,
-            "us" | "µs" => number * 1_000.0,
+            // The micro sign and the Greek letter.
+            "us" | "\u{b5}s" | "\u{3bc}s" => number * 1_000.0,
             "ms" => number * 1_000_000.0,
             "s" => number * 1_000_000_000.0,
             "m" => number * 60.0 * 1_000_000_000.0,
@@ -398,7 +399,8 @@ pub fn parse_options(options: &Value) -> Result<TestConfig> {
     }
 
     if let Some(v) = obj.get("thresholds") {
-        config.thresholds = parse_thresholds(v)?;
+        config.thresholds = parse_thresholds(v)
+            .map_err(|error| crate::thresholds::InvalidThreshold(format!("{error:#}")))?;
     }
 
     if let Some(scenarios) = obj.get("scenarios") {
@@ -440,6 +442,9 @@ pub fn parse_options(options: &Value) -> Result<TestConfig> {
 }
 
 fn parse_thresholds(value: &Value) -> Result<HashMap<String, Vec<crate::thresholds::Threshold>>> {
+    if value.is_null() {
+        return Ok(HashMap::new());
+    }
     let obj = value.as_object().context("thresholds must be an object")?;
 
     let mut thresholds = HashMap::new();
@@ -449,6 +454,8 @@ fn parse_thresholds(value: &Value) -> Result<HashMap<String, Vec<crate::threshol
                 .iter()
                 .map(|v| parse_one_threshold(name, v))
                 .collect::<Result<Vec<_>>>()?,
+            Value::Null => Vec::new(),
+            // k6 requires an array.
             Value::String(s) => vec![crate::thresholds::Threshold::from_expression(s.clone())],
             _ => bail!(
                 "threshold for {name} must be a string, array of strings, or array of objects"
@@ -459,47 +466,101 @@ fn parse_thresholds(value: &Value) -> Result<HashMap<String, Vec<crate::threshol
     Ok(thresholds)
 }
 
-/// CG-4: parse one entry in a threshold array. Accepts either:
-///   - a bare string `"p(95)<2000"` (legacy form, `abort_on_fail = false`)
-///   - an object `{ threshold: "...", abortOnFail: bool, delayAbortEval: "500ms" }`
-/// Object form matches upstream's `thresholdConfig` shape. `delayAbortEval`
-/// is parsed via the shared `parse_duration` so `'500ms'`, `'10s'`, `'1m30s'`
-/// all work; default is zero (immediate abort once the threshold first
-/// fails).
+/// CG-4: parse one entry in a threshold array: an expression such as `"p(95)<2000"`, or
+/// an object `{ threshold: "...", abortOnFail: bool, delayAbortEval: "500ms" }`.
+///
+/// Only wrong types are errors here, because they are errors in k6 even with
+/// `--no-thresholds`. A missing expression becomes an empty one, and
+/// [`crate::thresholds::validate`] rejects it if thresholds are enabled.
 fn parse_one_threshold(metric_name: &str, v: &Value) -> Result<crate::thresholds::Threshold> {
-    if let Some(s) = v.as_str() {
-        return Ok(crate::thresholds::Threshold::from_expression(s));
+    let empty = serde_json::Map::new();
+    let obj = match v {
+        Value::String(s) => return Ok(crate::thresholds::Threshold::from_expression(s)),
+        Value::Null => &empty,
+        Value::Object(obj) => obj,
+        _ => bail!("threshold entry for {metric_name} must be a string or object, got {v}"),
+    };
+    let wrong_type = |name: &str, kind: &str, value: &Value| {
+        anyhow::anyhow!("threshold for {metric_name}: {name} must be {kind}, got {value}")
+    };
+    let mut threshold = crate::thresholds::Threshold::from_expression("");
+    // As in k6, the case of a name does not matter, null leaves the default, and of
+    // several spellings the last in byte order wins, but all must have the right type.
+    let mut fields: Vec<_> = obj.iter().filter(|(_, value)| !value.is_null()).collect();
+    fields.sort_by_key(|(name, _)| *name);
+    for (name, value) in fields {
+        if name.eq_ignore_ascii_case("threshold") {
+            let expression = value.as_str();
+            threshold.expression = expression
+                .ok_or_else(|| wrong_type(name, "a string", value))?
+                .to_owned();
+        } else if name.eq_ignore_ascii_case("abortOnFail") {
+            let abort = value.as_bool();
+            threshold.abort_on_fail = abort.ok_or_else(|| wrong_type(name, "a boolean", value))?;
+        } else if name.eq_ignore_ascii_case("delayAbortEval") {
+            threshold.delay_abort_eval = match value {
+                Value::Number(ms) => delay_from_millis(ms.as_f64().unwrap_or(0.0)),
+                Value::String(s) => parse_delay(s)
+                    .with_context(|| format!("threshold for {metric_name}: {name} {s:?}"))?,
+                _ => return Err(wrong_type(name, "a duration", value)),
+            };
+        }
     }
-    if let Some(obj) = v.as_object() {
-        let expression = obj
-            .get("threshold")
-            .and_then(Value::as_str)
-            .with_context(|| {
-                format!(
-                    "threshold object for {metric_name} missing required string field `threshold`"
-                )
-            })?
-            .to_string();
-        let abort_on_fail = obj
-            .get("abortOnFail")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let delay_abort_eval = match obj.get("delayAbortEval") {
-            None => std::time::Duration::ZERO,
-            Some(Value::String(s)) => parse_duration(s).with_context(|| {
-                format!("threshold for {metric_name}: invalid delayAbortEval {s:?}")
-            })?,
-            Some(other) => bail!(
-                "threshold for {metric_name}: delayAbortEval must be a duration string, got {other:?}"
-            ),
-        };
-        return Ok(crate::thresholds::Threshold {
-            expression,
-            abort_on_fail,
-            delay_abort_eval,
-        });
+    Ok(threshold)
+}
+
+/// A negative delay is no delay, and one that is too long never ends.
+fn delay_from_millis(ms: f64) -> Duration {
+    if ms > 0.0 {
+        Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(Duration::MAX)
+    } else {
+        Duration::ZERO
     }
-    bail!("threshold entry for {metric_name} must be a string or object, got {v:?}")
+}
+
+/// Parse a number of milliseconds or a duration such as `-1d2h30m`, as k6 does. It is
+/// stricter than [`parse_duration`] about spaces and days, and allows a sign.
+fn parse_delay(text: &str) -> Result<Duration> {
+    if let Some(ms) = crate::go_float::parse(text) {
+        return Ok(delay_from_millis(ms));
+    }
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    anyhow::ensure!(
+        !unsigned.contains(char::is_whitespace),
+        "a duration has no spaces"
+    );
+    // Only whole days, and only before the other units.
+    let (days, rest) = match unsigned.split_once('d') {
+        Some((days, rest)) => (Some(days), rest),
+        None => (None, unsigned),
+    };
+    anyhow::ensure!(!rest.contains('d'), "days must come first");
+    let mut delay = match rest {
+        "" if days.is_some() => Duration::ZERO,
+        // Without a unit this would be a number, which was ruled out.
+        _ if rest.ends_with(|c: char| c.is_ascii_digit() || c == '.') => {
+            bail!("missing duration unit")
+        }
+        _ => parse_duration(rest)?,
+    };
+    // Where Go's durations end.
+    anyhow::ensure!(
+        delay <= Duration::from_nanos(1 << 63),
+        "duration out of range"
+    );
+    if let Some(days) = days {
+        anyhow::ensure!(
+            !days.is_empty() && days.bytes().all(|b| b.is_ascii_digit()),
+            "days must be a whole number"
+        );
+        let seconds = days.parse().unwrap_or(u64::MAX).saturating_mul(24 * 60 * 60);
+        delay = delay.saturating_add(Duration::from_secs(seconds));
+    }
+    Ok(if text.starts_with('-') {
+        Duration::ZERO
+    } else {
+        delay
+    })
 }
 
 fn parse_scenarios(value: &Value) -> Result<HashMap<String, ScenarioConfig>> {
@@ -865,13 +926,71 @@ mod tests {
     }
 
     #[test]
-    fn parse_object_form_missing_threshold_field_errors() {
-        let opts = json!({
-            "thresholds": {
-                "checks": [{ "abortOnFail": true }]
-            }
-        });
-        assert!(parse_options(&opts).is_err());
+    fn a_missing_threshold_expression_is_left_to_validation() {
+        // --no-thresholds must be able to skip the error.
+        let opts = json!({ "thresholds": { "checks": [{ "abortOnFail": true }, null] } });
+        let config = parse_options(&opts).unwrap();
+        let expressions: Vec<_> = config.thresholds["checks"]
+            .iter()
+            .map(|t| (t.expression.as_str(), t.abort_on_fail))
+            .collect();
+        assert_eq!(expressions, [("", true), ("", false)]);
+    }
+
+    #[test]
+    fn delay_abort_eval_is_read_as_in_k6() {
+        let delay = |delay: Value| {
+            let threshold = json!({ "threshold": "rate>0", "delayAbortEval": delay });
+            let config = parse_options(&json!({ "thresholds": { "checks": [threshold] } }))?;
+            anyhow::Ok(config.thresholds["checks"][0].delay_abort_eval)
+        };
+        for (value, millis) in [
+            (json!(1500), 1500),
+            (json!(-5), 0),
+            (json!(null), 0),
+            (json!("1e3"), 1000),
+            (json!("1_000"), 1000),
+            (json!("+5"), 5),
+            (json!("NaN"), 0),
+            (json!("2s"), 2000),
+            (json!("+1s"), 1000),
+            (json!("-1s"), 0),
+            (json!("1s500ms"), 1500),
+            (json!("1\u{b5}s1\u{3bc}s998us"), 1),
+            (json!("+1d2h"), 26 * 60 * 60 * 1000),
+        ] {
+            let expected = Duration::from_millis(millis);
+            assert_eq!(delay(value.clone()).unwrap(), expected, "{value}");
+        }
+        for value in [json!("inf"), json!("1e30"), json!(1e30)] {
+            assert_eq!(delay(value.clone()).unwrap(), Duration::MAX, "{value}");
+        }
+        for text in [
+            "", "x", "s", "+", "- 1s", "+-1s", "--1s", " 1s", "1s ", " 5", "5 ", "1 s", "1.5d",
+            "1d1d", "2h1d", "d", "1d5", "1m30", "1D", "1w", "1e3s", "1_000s", "1e999",
+            "99999999999h",
+        ] {
+            assert!(delay(json!(text)).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn threshold_fields_ignore_case() {
+        let parse = |entry: Value| parse_options(&json!({ "thresholds": { "checks": [entry] } }));
+        let config = parse(json!({
+            "Threshold": "rate>0", "abortonfail": true, "DELAYABORTEVAL": "1s",
+        }))
+        .unwrap();
+        assert_eq!(
+            config.thresholds["checks"],
+            [crate::thresholds::Threshold {
+                expression: "rate>0".into(),
+                abort_on_fail: true,
+                delay_abort_eval: Duration::from_secs(1),
+            }]
+        );
+        let both = json!({ "threshold": "rate>0", "abortOnFail": "x", "abortonfail": true });
+        assert!(parse(both).is_err());
     }
 
     #[test]

@@ -14,6 +14,44 @@ use crate::traits::HttpExchange;
 /// `internal/metrics/engine/engine.go`).
 const ALWAYS_SELECTED: &str = "http_req_duration{expected_response:true}";
 
+/// What [`BuiltinMetrics`] records.
+const BUILTIN_KINDS: [(MetricKind, &[&str]); 4] = [
+    (
+        MetricKind::Counter,
+        &[
+            "data_received",
+            "data_sent",
+            "dropped_iterations",
+            "grpc_reqs",
+            "http_reqs",
+            "iterations",
+            "ws_msgs_received",
+            "ws_msgs_sent",
+            "ws_sessions",
+        ],
+    ),
+    (MetricKind::Gauge, &["vus", "vus_max"]),
+    (MetricKind::Rate, &["checks", "http_req_failed"]),
+    (
+        MetricKind::Trend,
+        &[
+            "group_duration",
+            "grpc_req_duration",
+            "http_req_blocked",
+            "http_req_connecting",
+            "http_req_duration",
+            "http_req_receiving",
+            "http_req_sending",
+            "http_req_tls_handshaking",
+            "http_req_waiting",
+            "iteration_duration",
+            "ws_connecting",
+            "ws_ping",
+            "ws_session_duration",
+        ],
+    ),
+];
+
 /// Tags a series that stands for all the tag sets past the series limit.
 const OVERFLOW_TAG: (&str, &str) = ("k6rs_overflow", "true");
 
@@ -39,8 +77,8 @@ const OVERFLOW_TAG: (&str, &str) = ("k6rs_overflow", "true");
 /// maintained in parallel for threshold expressions.
 pub struct MetricsRegistry {
     metric_contains: Mutex<HashMap<String, String>>,
-    /// Every `Rate`, with or without samples.
-    rate_names: Mutex<HashSet<String>>,
+    /// The type of every metric, with or without samples.
+    kinds: Mutex<HashMap<String, MetricKind>>,
     counters: Mutex<Families<CounterMetric>>,
     gauges: Mutex<Families<GaugeMetric>>,
     rates: Mutex<Families<RateMetric>>,
@@ -498,14 +536,21 @@ pub fn snapshot_percentile_ms(
 impl MetricsRegistry {
     /// Metadata registered once per JS metric constructor, not per sample.
     pub fn register(&self, name: &str, kind: MetricKind, contains: &str) {
-        if kind == MetricKind::Rate {
-            self.rate_names.lock().unwrap().insert(name.to_owned());
-        }
+        self.kinds
+            .lock()
+            .unwrap()
+            .entry(name.to_owned())
+            .or_insert(kind);
         self.metric_contains
             .lock()
             .unwrap()
             .entry(name.to_owned())
             .or_insert_with(|| contains.to_owned());
+    }
+
+    /// The type of each built-in metric and each one that the script has created.
+    pub fn kinds(&self) -> HashMap<String, MetricKind> {
+        self.kinds.lock().unwrap().clone()
     }
 
     pub fn contains(&self, name: &str) -> String {
@@ -555,7 +600,12 @@ impl MetricsRegistry {
         }
         Self {
             metric_contains: Mutex::default(),
-            rate_names: Mutex::new(["checks", "http_req_failed"].map(String::from).into()),
+            kinds: Mutex::new(
+                BUILTIN_KINDS
+                    .iter()
+                    .flat_map(|(kind, names)| names.iter().map(|name| (name.to_string(), *kind)))
+                    .collect(),
+            ),
             counters: Mutex::default(),
             gauges: Mutex::default(),
             rates: Mutex::default(),
@@ -875,7 +925,14 @@ impl MetricsRegistry {
         snapshot.gauges.sort_by(|a, b| a.0.cmp(&b.0));
         snapshot.rates.sort_by(|a, b| a.0.cmp(&b.0));
         snapshot.trends.sort_by(|a, b| a.0.cmp(&b.0));
-        snapshot.rate_names = self.rate_names.lock().unwrap().clone();
+        snapshot.rate_names = self
+            .kinds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, kind)| **kind == MetricKind::Rate)
+            .map(|(name, _)| name.clone())
+            .collect();
         snapshot.group_tree = self.group_tree.lock().unwrap().snapshot();
         snapshot
     }

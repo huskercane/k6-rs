@@ -301,6 +301,7 @@ Other settings include `tlsVersion`, `maxRedirects`, `userAgent`, `hosts`, `blac
 - Extension system via `k6/x/` (loads from `extensions/` directory)
 - Ctrl+C graceful shutdown: the first press interrupts `setup()`, or stops the VUs and lets `teardown()` finish. The second exits at once
 - `setupTimeout` and `teardownTimeout` (60 seconds by default). As in k6, they include the script's init code but apply only if the script defines the hook. If init code alone exceeds the limit, k6-rs exits 100 or 101, where k6 v2.4.0 exits 255
+- Threshold validation before the run. An unknown metric, a malformed expression or selector, or a method that the metric type does not support exits with code 104, as in k6. `--no-thresholds` skips it
 - k6 exit codes for a setup timeout (100), a teardown timeout (101) and an interrupted run (105). They take precedence over failed thresholds (99)
 
 ## Example: Long-Duration Soak Test

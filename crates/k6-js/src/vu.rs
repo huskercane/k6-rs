@@ -428,6 +428,7 @@ impl QuickJsVu {
                 .call((data,))
                 .catch(&ctx)
                 .map_err(|e| anyhow::anyhow!("handleSummary() error: {e:?}"))?;
+            let result = self.resolve_hook_result("handleSummary", result)?;
 
             // Result should be an object: { "stdout": "...", "file.json": "..." }
             let mut outputs = Vec::new();

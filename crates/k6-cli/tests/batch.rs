@@ -39,6 +39,7 @@ struct Observed {
     host_b: usize,
     /// Request paths in order of arrival.
     arrivals: Vec<String>,
+    stdout: String,
 }
 
 async fn handle(
@@ -171,6 +172,7 @@ export const options = {{ hosts: {{'a.test': '127.0.0.1', 'b.test': '127.0.0.1'}
         host_a: host("a"),
         host_b: host("b"),
         arrivals: state.arrivals,
+        stdout: String::from_utf8(result.stdout).unwrap(),
     }
 }
 
@@ -322,4 +324,38 @@ async fn hooks_send_requests_and_follow_the_batch_limits() {
             assert_eq!(last, "/done/0/1/2/3/4/5/6/7", "{case}");
         }
     }
+}
+
+/// As in k6, requests made while reporting are not part of the measured run.
+#[tokio::test]
+async fn async_handle_summary_prints_its_result_without_adding_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let samples = dir.path().join("samples.json");
+    let seen = observe_script(
+        "vus: 1, iterations: 1",
+        "export function setup() { http.get(a + 'setup'); }
+         export default function() { http.get(a + 'vu'); }
+         export function teardown() { http.get(a + 'teardown'); }
+         export async function handleSummary(data) {
+             const r = await http.asyncRequest('GET', a + 'summary');
+             const count = data.metrics.http_reqs.values.count;
+             return { stdout: `status=${r.status} count=${count}` };
+         }",
+        &["--out", &format!("json={}", samples.display())],
+        Some(1),
+    )
+    .await;
+    assert_eq!(seen.arrivals, ["/setup", "/vu", "/teardown", "/summary"]);
+    assert!(
+        seen.stdout.contains("status=200 count=3"),
+        "{}",
+        seen.stdout
+    );
+    let samples = std::fs::read_to_string(samples).unwrap();
+    let requests = samples
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|line| line["type"] == "Point" && line["metric"] == "http_reqs")
+        .count();
+    assert_eq!(requests, 3);
 }

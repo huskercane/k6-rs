@@ -429,7 +429,9 @@ pub(crate) fn finish_http_response(
             }
         }
         Err(e) => {
-            if let Some(m) = metrics {
+            if let Some(m) = metrics
+                && !e.is::<crate::lifecycle::NotSent>()
+            {
                 let timings = Timings::default();
                 let expected = response_callback.expected(0);
                 let mut all_tags: Vec<(String, String)> = user_tags.clone();

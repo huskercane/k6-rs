@@ -549,7 +549,7 @@ async fn run_test(
     // Its sleep, HTTP, WebSocket and gRPC calls block on the runtime, which panics
     // on a thread that is driving it, as this one is. Create and use the context
     // only inside `block_in_place`.
-    let hook_vu = || {
+    let hook_vu = |metrics: BuiltinMetrics| {
         QuickJsVu::new_full_with_console(
             0,
             &script,
@@ -557,7 +557,7 @@ async fn run_test(
             handle.clone(),
             Arc::clone(&client),
             Backpressure::new(1),
-            Some(metrics.clone()),
+            Some(metrics),
             script_dir.clone(),
             console_output.clone(),
             BatchLimits::from(&test_config),
@@ -576,7 +576,7 @@ async fn run_test(
         }
     } else {
         tokio::task::block_in_place(|| {
-            let mut setup_vu = hook_vu()?;
+            let mut setup_vu = hook_vu(metrics.clone())?;
             if setup_vu.has_setup() {
                 eprintln!("  running setup()...");
                 setup_vu.run_setup()
@@ -948,7 +948,7 @@ async fn run_test(
         control.hook(false).await?;
     } else if started && !cli.no_teardown {
         tokio::task::block_in_place(|| {
-            let mut teardown_vu = hook_vu()?;
+            let mut teardown_vu = hook_vu(metrics.clone())?;
             if teardown_vu.has_teardown() {
                 eprintln!("  running teardown()...");
                 if let Some(ref data) = setup_data {
@@ -1006,7 +1006,9 @@ async fn run_test(
         // Try handleSummary() if defined, else use default summary
         let mut used_handle_summary = false;
         tokio::task::block_in_place(|| {
-            let mut summary_vu = hook_vu()?;
+            // The run is already measured. Keep what the report itself does out of
+            // the outputs, which still receive samples from the run's registry.
+            let mut summary_vu = hook_vu(BuiltinMetrics::new())?;
             if summary_vu.has_handle_summary() {
                 let summary_data = k6_core::summary::build_summary_data(
                     &snapshot,

@@ -39,6 +39,7 @@ struct Observed {
     host_b: usize,
     /// Request paths in order of arrival.
     arrivals: Vec<String>,
+    stdout: String,
 }
 
 async fn handle(
@@ -103,12 +104,25 @@ async fn handle(
     let _ = socket.write_all(response.as_bytes()).await;
 }
 
-/// Run a script with URL prefixes `a` and `b` for two hosts on one server.
+/// Run `expect.body` as the default function.
 async fn observe(expect: Expect) -> Observed {
     observe_with("hyper", expect).await
 }
 
 async fn observe_with(client: &str, expect: Expect) -> Observed {
+    let code = format!("export default function() {{ {} }}", expect.body);
+    let args = &["--no-summary"];
+    observe_script(client, expect.options, &code, args, expect.release_at).await
+}
+
+/// Run a script with URL prefixes `a` and `b` for two hosts on one server.
+async fn observe_script(
+    client: &str,
+    options: &str,
+    code: &str,
+    args: &[&str],
+    release_at: Option<usize>,
+) -> Observed {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let dir = tempfile::tempdir().unwrap();
@@ -117,17 +131,18 @@ async fn observe_with(client: &str, expect: Expect) -> Observed {
         &script,
         format!(
             "import http from 'k6/http';
+import {{ sleep }} from 'k6';
 const a = 'http://a.test:{port}/', b = 'http://b.test:{port}/';
-export const options = {{ hosts: {{'a.test': '127.0.0.1', 'b.test': '127.0.0.1'}}, {} }};
-export default function() {{ {} }}",
-            expect.options, expect.body
+export const options = {{ hosts: {{'a.test': '127.0.0.1', 'b.test': '127.0.0.1'}}, {options} }};
+{code}"
         ),
     )
     .unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_k6-rs"));
     cmd.env("K6RS_HTTP_CLIENT", client)
         .env("NO_PROXY", "*")
-        .args(["run", "--no-summary"])
+        .arg("run")
+        .args(args)
         .arg(&script)
         .kill_on_drop(true);
     let state = Arc::new(Mutex::new(State::default()));
@@ -140,7 +155,7 @@ export default function() {{ {} }}",
                 result = &mut output => break result.unwrap(),
                 accepted = listener.accept() => {
                     let socket = accepted.unwrap().0;
-                    sockets.spawn(handle(socket, state.clone(), expect.release_at, gate.clone()));
+                    sockets.spawn(handle(socket, state.clone(), release_at, gate.clone()));
                 }
             }
         }
@@ -163,6 +178,7 @@ export default function() {{ {} }}",
         host_a: host("a"),
         host_b: host("b"),
         arrivals: state.arrivals,
+        stdout: String::from_utf8(result.stdout).unwrap(),
     }
 }
 
@@ -291,4 +307,80 @@ async fn hard_stop_drops_running_and_waiting_batch_requests() {
     .await;
     // The two sent requests are dropped and the other six never start.
     assert_eq!(seen.arrivals.len(), 2);
+}
+
+/// Hooks run outside the VU pool, on their own HTTP binding. With the REST server
+/// enabled, setup and teardown take yet another path.
+#[tokio::test]
+async fn hooks_send_requests_and_follow_the_batch_limits() {
+    const REST: &[&str] = &["--no-summary", "--address", "127.0.0.1:0"];
+    for (hook, args) in [
+        ("setup", &["--no-summary"][..]),
+        ("teardown", &["--no-summary"]),
+        ("handleSummary", &[]),
+        ("setup", REST),
+        ("teardown", REST),
+    ] {
+        for (options, urls, peak) in [
+            ("batchPerHost: 3", "a + i", 3),
+            ("batch: 5", "(i % 2 ? a : b) + i", 5),
+        ] {
+            let case = format!("{hook} {args:?} {options}");
+            let seen = observe_script(
+                "hyper",
+                &format!("vus: 1, iterations: 1, {options}"),
+                &format!(
+                    "export default function() {{}}
+                     export function {hook}() {{
+                         sleep(0.01);
+                         const r = http.batch([0, 1, 2, 3, 4, 5, 6, 7].map(i => {urls}));
+                         http.get(a + 'done' + r.map(x => x.body).join(''));
+                         return {{}};
+                     }}"
+                ),
+                args,
+                Some(peak),
+            )
+            .await;
+            assert_eq!(seen.peak, peak, "{case}");
+            assert_eq!(seen.arrivals.len(), 9, "{case}");
+            let last = seen.arrivals.last().unwrap();
+            assert_eq!(last, "/done/0/1/2/3/4/5/6/7", "{case}");
+        }
+    }
+}
+
+/// As in k6, requests made while reporting are not part of the measured run.
+#[tokio::test]
+async fn async_handle_summary_prints_its_result_without_adding_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let samples = dir.path().join("samples.json");
+    let seen = observe_script(
+        "hyper",
+        "vus: 1, iterations: 1",
+        "export function setup() { http.get(a + 'setup'); }
+         export default function() { http.get(a + 'vu'); }
+         export function teardown() { http.get(a + 'teardown'); }
+         export async function handleSummary(data) {
+             const r = await http.asyncRequest('GET', a + 'summary');
+             const count = data.metrics.http_reqs.values.count;
+             return { stdout: `status=${r.status} count=${count}` };
+         }",
+        &["--out", &format!("json={}", samples.display())],
+        Some(1),
+    )
+    .await;
+    assert_eq!(seen.arrivals, ["/setup", "/vu", "/teardown", "/summary"]);
+    assert!(
+        seen.stdout.contains("status=200 count=3"),
+        "{}",
+        seen.stdout
+    );
+    let samples = std::fs::read_to_string(samples).unwrap();
+    let requests = samples
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|line| line["type"] == "Point" && line["metric"] == "http_reqs")
+        .count();
+    assert_eq!(requests, 3);
 }

@@ -350,6 +350,17 @@ fn run_batch<C: HttpClient + 'static>(
     stream::iter(sends).buffer_unordered(limits.total.max(1))
 }
 
+/// [`run_batch`] for callers that block on the whole batch: results in input order.
+pub(crate) async fn run_batch_to_end<C: HttpClient + 'static>(
+    requests: Vec<HttpRequest>,
+    limits: BatchLimits,
+    client: &Arc<C>,
+) -> Vec<anyhow::Result<HttpResponse>> {
+    let mut results: Vec<_> = run_batch(requests, limits, client).collect().await;
+    results.sort_unstable_by_key(|(i, _)| *i);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
 /// The hard-cancellation tier (the second of the two-tier stop). When `token`
 /// fires — the executor raises it once the graceful-stop deadline (`gracefulStop`,
 /// default 30s) expires — a VU still parked mid-op is `force_unwind`-ed and its

@@ -20,7 +20,8 @@ use k6_core::metrics::BuiltinMetrics;
 
 use crate::api::http::register_yielding_http;
 use crate::runtime::{self, VU_MAX_STACK};
-use crate::vu::prepare_script_with_dir;
+use crate::init_network::InitNetworkBlock;
+use crate::vu::{evaluate_script, prepare_script_with_dir};
 pub use crate::vu_sched::BatchLimits;
 use crate::vu_sched::{OpDone, Resume, Shared, VuCoroutine, Yield, YielderPtr};
 
@@ -64,6 +65,33 @@ pub(crate) enum IterationOutcome {
     Interrupted,
 }
 
+/// Collects the first init failure of any VU sharing it, and stops the run then. A VU
+/// that fails to initialize runs no iterations.
+#[derive(Clone, Default)]
+pub struct InitFailure {
+    message: std::sync::Arc<std::sync::OnceLock<String>>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl InitFailure {
+    /// `cancel` is cancelled on the first failure.
+    pub fn new(cancel: tokio_util::sync::CancellationToken) -> Self {
+        Self {
+            message: Default::default(),
+            cancel,
+        }
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        self.message.get().map(String::as_str)
+    }
+
+    fn report(&self, error: &anyhow::Error) {
+        let _ = self.message.set(format!("{error:#}"));
+        self.cancel.cancel();
+    }
+}
+
 /// Everything a coroutine VU needs to run a user script beyond the k6 API: the
 /// source plus the per-run script environment (`__ENV`), the `setup()` result
 /// (`__k6_setup_data`), and which exported function to call each iteration
@@ -86,6 +114,8 @@ pub struct VuSpec {
     pub console: Option<k6_core::console::ConsoleSink>,
     /// The script's `batch` and `batchPerHost` options.
     pub batch_limits: BatchLimits,
+    /// Where VUs report that the script's init code failed.
+    pub init_failure: InitFailure,
 }
 
 impl VuSpec {
@@ -149,6 +179,9 @@ fn bootstrap_api(
     // no-op stub would silently diverge script results vs the sync VU + upstream.
     crate::vu::QuickJsVu::register_fail(ctx)?;
     crate::vu::QuickJsVu::register_random_seed(ctx)?;
+    if let Some(dir) = &spec.script_dir {
+        crate::vu::QuickJsVu::register_open(ctx, dir.clone())?;
+    }
 
     // Dependency-free k6 API (all &Ctx, no block_on — safe in the coroutine).
     crate::api::encoding::register(ctx)?;
@@ -241,9 +274,21 @@ pub(crate) fn build_coroutine_vu_spec(
                 "globalThis.__resolvers = {}; globalThis.__done = false; globalThis.__ret = '';",
             )
             .expect("driver globals");
-            if let Err(e) = ctx.eval::<(), _>(prepared.as_bytes()) {
-                eprintln!("[coroutine_vu] script init error: {e:?}");
+        });
+        let network = ctx
+            .with(|ctx| InitNetworkBlock::install(&ctx))
+            .expect("block network during init");
+        let evaluated = ctx.with(|ctx| evaluate_script(&ctx, &prepared));
+        if let Err(error) = network.settle(&ctx, evaluated) {
+            // The hard stop interrupts init code too, which is not a failure.
+            if !hard_token.is_cancelled() {
+                spec.init_failure.report(&error);
             }
+            return;
+        }
+        ctx.with(|ctx| {
+            network.lift(&ctx).expect("allow network after init");
+            let _ = ctx.globals().set("__open_init_only", false);
             // Resolve the exec function ONCE (after the script defines it) so the
             // per-iteration body is a fixed string (no re-parse). Falls back to the
             // default export if the named function is missing.

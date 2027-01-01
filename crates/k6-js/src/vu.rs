@@ -9,6 +9,7 @@ use k6_core::backpressure::Backpressure;
 use k6_core::metrics::BuiltinMetrics;
 use k6_core::traits::HttpClient;
 
+use crate::init_network::InitNetworkBlock;
 use crate::runtime;
 use crate::vu_sched::BatchLimits;
 
@@ -196,7 +197,7 @@ impl QuickJsVu {
         batch_limits: BatchLimits,
         control: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<Self> {
-        Self::build(
+        let (vu, network) = Self::initialize(
             vu_id,
             script,
             env,
@@ -208,8 +209,14 @@ impl QuickJsVu {
             console_output,
             batch_limits,
             control,
-            |_| Ok(()),
-        )
+        )?;
+        vu.ctx.with(|ctx| {
+            network.lift(&ctx)?;
+            // Init is done, so disable open() too.
+            ctx.globals().set("__open_init_only", false)?;
+            anyhow::Ok(())
+        })?;
+        Ok(vu)
     }
 
     /// Run the script's init code with the full k6 API but no network access, and
@@ -225,13 +232,12 @@ impl QuickJsVu {
         script_dir: Option<PathBuf>,
         handle: tokio::runtime::Handle,
     ) -> Result<serde_json::Value> {
-        let attempts = NetworkAttempts::default();
-        let vu = Self::build(
+        let (vu, network) = Self::initialize(
             0,
             script,
             env,
             handle,
-            Arc::new(RefusingClient(attempts.clone())),
+            Arc::new(NoClient),
             Backpressure::new(1),
             Some(BuiltinMetrics::new()),
             script_dir,
@@ -239,39 +245,14 @@ impl QuickJsVu {
             Some(k6_core::console::ConsoleSink::discard()),
             BatchLimits::default(),
             None,
-            |ctx| {
-                // Every WebSocket and gRPC call needs a connection from one of these.
-                for (function, what) in [
-                    ("__ws_open", "opens a WebSocket"),
-                    ("__grpc_connect", "opens a gRPC connection"),
-                ] {
-                    let attempts = attempts.clone();
-                    let refuse = move || -> rquickjs::Result<()> {
-                        Err(rquickjs::Error::new_from_js_message(
-                            "call",
-                            "connection",
-                            attempts.refuse(what).to_string(),
-                        ))
-                    };
-                    ctx.globals()
-                        .set(function, Function::new(ctx.clone(), refuse)?)?;
-                }
-                Ok(())
-            },
-        );
-        // Checked first: init code may have caught the refusal, or failed due to it.
-        if let Some(what) = attempts.0.get() {
-            anyhow::bail!(
-                "the script {what} in the init context, which is not supported; \
-                 move it to setup() or the default function"
-            );
-        }
-        vu?.options()
+        )?;
+        // Reading the options can run getters, which are still init code.
+        network.settle(&vu.ctx, vu.options())
     }
 
-    /// `before_script` runs once the k6 API is registered.
+    /// Run the script's init code. The network is still blocked on return.
     #[allow(clippy::too_many_arguments)]
-    fn build<C: HttpClient + 'static>(
+    fn initialize<C: HttpClient + 'static>(
         vu_id: u32,
         script: &str,
         env: &[(String, String)],
@@ -283,8 +264,7 @@ impl QuickJsVu {
         console_output: Option<k6_core::console::ConsoleSink>,
         batch_limits: BatchLimits,
         control: Option<tokio_util::sync::CancellationToken>,
-        before_script: impl FnOnce(&rquickjs::Ctx<'_>) -> Result<()>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, InitNetworkBlock)> {
         let hook_cancel = control.clone();
         let rt = runtime::create_runtime()?;
         if let Some(control) = control.clone() {
@@ -292,7 +272,7 @@ impl QuickJsVu {
         }
         let ctx = runtime::create_context(&rt)?;
 
-        ctx.with(|ctx| {
+        let network = ctx.with(|ctx| {
             let globals = ctx.globals();
             globals.set("__VU", vu_id).context("failed to set __VU")?;
             globals
@@ -360,29 +340,20 @@ impl QuickJsVu {
                 crate::api::metrics::register(&ctx, m.registry.clone())?;
             }
 
-            before_script(&ctx)?;
-
-            // Evaluate the script
-            evaluate_script(&ctx, script)?;
-
-            Ok::<_, anyhow::Error>(())
+            InitNetworkBlock::install(&ctx)
         })?;
+        let evaluated = ctx.with(|ctx| evaluate_script(&ctx, script));
+        network.settle(&ctx, evaluated)?;
 
-        runtime::drain_pending_jobs(&ctx);
-
-        // Disable open() in VU context (init is done)
-        ctx.with(|ctx| {
-            let _ = ctx.globals().set("__open_init_only", false);
-        });
-
-        Ok(Self {
+        let vu = Self {
             hook_cancel,
             ctx,
             vu_id,
             iteration: 0,
             metrics,
             exec_fn: None,
-        })
+        };
+        Ok((vu, network))
     }
 
     /// The options the script exports, as they are once init code has finished.
@@ -411,7 +382,7 @@ impl QuickJsVu {
         self.metrics = Some(metrics);
     }
 
-    fn register_open(ctx: &rquickjs::Ctx<'_>, script_dir: PathBuf) -> Result<()> {
+    pub(crate) fn register_open(ctx: &rquickjs::Ctx<'_>, script_dir: PathBuf) -> Result<()> {
         let globals = ctx.globals();
 
         // __open_init_only flag — set to true during init, false during VU execution
@@ -749,28 +720,18 @@ impl QuickJsVu {
     }
 }
 
-/// What the script first tried to do on the network while that was not allowed.
-#[derive(Clone, Default)]
-struct NetworkAttempts(Arc<std::sync::OnceLock<&'static str>>);
+/// For contexts that never leave init, where the network is blocked.
+struct NoClient;
 
-impl NetworkAttempts {
-    fn refuse(&self, what: &'static str) -> anyhow::Error {
-        let _ = self.0.set(what);
-        anyhow::anyhow!("network access is not supported in the init context")
-    }
-}
-
-struct RefusingClient(NetworkAttempts);
-
-impl HttpClient for RefusingClient {
+impl HttpClient for NoClient {
     async fn send(&self, _: k6_core::traits::HttpRequest) -> Result<k6_core::traits::HttpResponse> {
-        Err(self.0.refuse("makes an HTTP request"))
+        anyhow::bail!("network access is not supported in the init context")
     }
 }
 
 /// Evaluate the user's script, telling a script that does not parse from one that
 /// throws.
-fn evaluate_script(ctx: &rquickjs::Ctx<'_>, script: &str) -> Result<()> {
+pub(crate) fn evaluate_script(ctx: &rquickjs::Ctx<'_>, script: &str) -> Result<()> {
     ctx.eval::<(), _>(script)
         .catch(ctx)
         .map_err(|e| match syntax_error(&e, script) {

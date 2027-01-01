@@ -12,7 +12,7 @@ use k6_core::config::{self, ExecutorType, TestConfig};
 use k6_core::executor::arrival::ArrivalCurve;
 use k6_core::executor::vu_ramp::VuRampSchedule;
 use k6_core::metrics::BuiltinMetrics;
-use k6_js::coroutine_vu::{BatchLimits, VuSpec};
+use k6_js::coroutine_vu::{BatchLimits, InitFailure, VuSpec};
 use k6_js::http_client::ReqwestHttpClient;
 use k6_js::hyper_client::{AnyHttpClient, HyperHttpClient};
 use k6_js::pool;
@@ -658,6 +658,7 @@ async fn run_test(
     let active_vus = Arc::new(std::sync::Mutex::new(0_u32));
     metrics.set_vus(0);
     metrics.set_vus_max(max_vus);
+    let init_failure = InitFailure::new(cancel.clone());
     let mut scenarios = tokio::task::JoinSet::new();
     if let Some(control) = &control {
         control.phase(7);
@@ -674,6 +675,7 @@ async fn run_test(
             exec_fn: scenario.exec.clone(),
             console: console_output.clone(),
             batch_limits: BatchLimits::from(&test_config),
+            init_failure: init_failure.clone(),
         };
         let graceful_stop = scenario.graceful_stop;
         let name = name.clone();
@@ -942,17 +944,19 @@ async fn run_test(
 
     // Stop threshold evaluation once workload execution is complete.
     threshold_stop.cancel();
-    if let Some(error) = scenario_error {
-        return Err(error);
-    }
+    // A failed run still has to clean up what setup() created and flush the outputs.
+    let mut run_error = scenario_error.or_else(|| {
+        let message = init_failure.message()?;
+        Some(anyhow::anyhow!("initializing a VU: {message}"))
+    });
 
     // Run teardown() if the script defines it (unless --no-teardown)
-    if started
+    let teardown = if started
         && !cli.no_teardown
         && let Some(control) = &control
     {
         control.phase(8);
-        control.hook(false).await?;
+        control.hook(false).await.map(|_| ())
     } else if started && !cli.no_teardown {
         tokio::task::block_in_place(|| {
             let mut teardown_vu = hook_vu(metrics.clone())?;
@@ -964,12 +968,33 @@ async fn run_test(
                 teardown_vu.run_teardown()?;
             }
             anyhow::Ok(())
-        })?;
+        })
+    } else {
+        Ok(())
+    };
+    if let Err(error) = teardown {
+        if run_error.is_some() {
+            eprintln!("  warning: teardown() failed too: {error:#}");
+        } else {
+            run_error = Some(error);
+        }
     }
 
     if let Some(control) = &control {
         control.close_lifecycle().await;
         control.end();
+    }
+
+    if let Some(error) = run_error {
+        let console_stats = console_writer.finish();
+        if console_stats.has_loss() {
+            eprintln!("  warning: {console_stats}");
+        }
+        stop_outputs(&mut output_plugins, &metrics).await;
+        if let Some(server) = server {
+            server.shutdown().await;
+        }
+        return Err(error);
     }
 
     // Use the shared execution window, including scheduled idle gaps but
@@ -1064,29 +1089,7 @@ async fn run_test(
         eprintln!("  warning: {console_stats}");
     }
 
-    // Stop output plugins. CG-6: also await event-stream writer tasks so
-    // the final NDJSON flush + sidecar emit complete before we exit.
-    // Order matters in three steps:
-    //   1. plugin.stop() — drops the plugin's local EventSink clone.
-    //   2. clear_event_sink() on the registry — drops the REGISTRY's
-    //      EventSink clone. Without this, the bounded channel keeps a
-    //      live sender and the writer's `rx.recv()` blocks forever.
-    //   3. await writer_handle — waits for the drained-and-closed signal.
-    let mut writer_handles = Vec::new();
-    for plugin in &mut output_plugins {
-        if let Err(e) = plugin.stop() {
-            eprintln!("  warning: output plugin stop error: {e}");
-        }
-        if let Some(h) = plugin.take_writer_handle() {
-            writer_handles.push(h);
-        }
-    }
-    metrics.registry.clear_event_sink();
-    for h in writer_handles {
-        if let Err(e) = h.await {
-            eprintln!("  warning: output writer task join error: {e}");
-        }
-    }
+    stop_outputs(&mut output_plugins, &metrics).await;
 
     if let Some(server) = server {
         server.shutdown().await;
@@ -1105,6 +1108,35 @@ async fn run_test(
     }
 
     Ok(())
+}
+
+async fn stop_outputs(
+    plugins: &mut [Box<dyn k6_core::output::Output>],
+    metrics: &BuiltinMetrics,
+) {
+    // Stop output plugins. CG-6: also await event-stream writer tasks so
+    // the final NDJSON flush + sidecar emit complete before we exit.
+    // Order matters in three steps:
+    //   1. plugin.stop() — drops the plugin's local EventSink clone.
+    //   2. clear_event_sink() on the registry — drops the REGISTRY's
+    //      EventSink clone. Without this, the bounded channel keeps a
+    //      live sender and the writer's `rx.recv()` blocks forever.
+    //   3. await writer_handle — waits for the drained-and-closed signal.
+    let mut writer_handles = Vec::new();
+    for plugin in plugins {
+        if let Err(e) = plugin.stop() {
+            eprintln!("  warning: output plugin stop error: {e}");
+        }
+        if let Some(h) = plugin.take_writer_handle() {
+            writer_handles.push(h);
+        }
+    }
+    metrics.registry.clear_event_sink();
+    for h in writer_handles {
+        if let Err(e) = h.await {
+            eprintln!("  warning: output writer task join error: {e}");
+        }
+    }
 }
 
 fn apply_cli_overrides(

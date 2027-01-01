@@ -214,3 +214,150 @@ fn rejects_scripts_whose_init_code_fails_before_generating_load() {
         assert_eq!(requests, 0, "{init}: {stderr}");
     }
 }
+
+#[test]
+fn rejects_network_access_while_initializing_vus() {
+    // Only VUs have a __VU above 0, so reading the options does not hit these.
+    for (init, error) in [
+        ("http.get('URL')", "makes an HTTP request"),
+        ("http.batch(['URL'])", "makes an HTTP request"),
+        ("http.asyncRequest('GET', 'URL')", "makes an HTTP request"),
+        (
+            "Promise.resolve().then(() => http.get('URL'))",
+            "makes an HTTP request",
+        ),
+        (
+            "queueMicrotask(() => { throw 1; }); queueMicrotask(() => http.get('URL'))",
+            "makes an HTTP request",
+        ),
+        (
+            "ws.connect('URL'.replace('http', 'ws'), null, () => {})",
+            "opens a WebSocket",
+        ),
+        (
+            "new grpc.Client().connect('URL'.slice(7, -1), { plaintext: true })",
+            "opens a gRPC connection",
+        ),
+    ] {
+        for load in [
+            "{ vus: 2, iterations: 4 }",
+            "{ scenarios: { a: { executor: 'constant-arrival-rate', rate: 20, duration: '20s', preAllocatedVUs: 2 } } }",
+        ] {
+            let started = std::time::Instant::now();
+            let (output, requests) = run(
+                &format!(
+                    "import http from 'k6/http';
+                     if (__VU > 0) {{ try {{ {init}; }} catch (e) {{}} }}
+                     export const options = {load};
+                     export default function () {{}}"
+                ),
+                &[],
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{init}: {stderr}");
+            assert!(stderr.contains(error), "{init}: {stderr}");
+            assert_eq!(requests, 0, "{init}: {stderr}");
+            assert!(started.elapsed().as_secs() < 10, "{init}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn rejects_network_access_while_reading_options() {
+    for getter in [
+        "return http.get('URL').status === 200 ? 2 : 5;",
+        "http.asyncRequest('GET', 'URL'); return 3;",
+        "Promise.resolve().then(() => http.get('URL')); return 3;",
+        "queueMicrotask(() => { throw 1; }); queueMicrotask(() => http.get('URL')); return 3;",
+    ] {
+        let (output, requests) = run(
+            &format!(
+                "import http from 'k6/http';
+                 export const options = {{ vus: 1, get iterations() {{ {getter} }} }};
+                 export default function () {{ http.get('URL'); }}"
+            ),
+            &["--no-setup"],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{getter}: {stderr}");
+        assert!(
+            stderr.contains("makes an HTTP request in the init context"),
+            "{getter}: {stderr}"
+        );
+        assert_eq!(requests, 0, "{getter}: {stderr}");
+    }
+}
+
+#[test]
+fn cleans_up_when_a_vu_fails_to_initialize() {
+    for (teardown, warning) in [("", false), ("throw new Error('TEARDOWN');", true)] {
+        for args in [&[][..], &["--address", "127.0.0.1:0"]] {
+            let samples = tempfile::NamedTempFile::new().unwrap();
+            let out = format!("json={}", samples.path().display());
+            let (output, requests) = run(
+                &format!(
+                    "import http from 'k6/http';
+                     if (__VU > 0) missing();
+                     export const options = {{ vus: 2, iterations: 4 }};
+                     export function setup() {{ http.get('URL'); return {{ id: 7 }}; }}
+                     export default function () {{}}
+                     export function teardown(data) {{
+                         if (data.id === 7) http.get('URL');
+                         {teardown}
+                     }}"
+                ),
+                &[args, &["--out", &out]].concat(),
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{stderr}");
+            // One request from setup() and one from teardown().
+            assert_eq!(requests, 2, "{stderr}");
+            assert!(stderr.contains("missing is not defined"), "{stderr}");
+            assert_eq!(
+                stderr.contains("teardown() failed too"),
+                warning,
+                "{stderr}"
+            );
+            let samples = std::fs::read_to_string(samples.path()).unwrap();
+            assert!(samples.contains("http_reqs"), "{samples}");
+        }
+    }
+}
+
+#[test]
+fn stops_the_run_when_a_vu_fails_to_initialize() {
+    // VU 0 initializes, so it may run iterations until VU 1 stops the run.
+    let started = std::time::Instant::now();
+    let (output, _) = run(
+        "import { sleep } from 'k6';
+         if (__VU > 0) missing();
+         export const options = { vus: 2, duration: '20s' };
+         export default function () { sleep(0.1); }",
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("missing is not defined"), "{stderr}");
+    assert!(started.elapsed().as_secs() < 10, "{stderr}");
+}
+
+#[test]
+fn allows_network_access_and_files_after_init() {
+    let (output, requests) = run(
+        "import http from 'k6/http';
+         const file = open('./lib.js');
+         export const options = { vus: 2, iterations: 4 };
+         export function setup() { http.get('URL'); }
+         export default async function () {
+             if (!file.includes('answer')) return;
+             http.get('URL');
+             http.batch(['URL']);
+             await http.asyncRequest('GET', 'URL');
+         }
+         export function teardown() { http.get('URL'); }",
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(requests, 2 + 4 * 3, "{stderr}");
+}

@@ -41,7 +41,7 @@ Build with `cargo build --release --locked -p k6-rs`, then run `node profiling/b
 | 10 VUs batching six GETs per iteration | 1,200 | 783 | 60 | 60 |
 | 50 VUs batching six GETs per iteration | 6,000 | 4,072 | 300 | 300 |
 
-All three runs delivered every expected GET. The probe also measures concurrency with a separate 20 ms response delay. Over ten batches of six GETs from one VU, the revised pool reached two requests in flight (median 66.5 ms per batch) and k6 reached six (22 ms). See [#28](https://github.com/huskercane/k6-rs/issues/28). Timings and connection counts can vary with scheduling.
+All three runs delivered every expected GET. The probe also measures concurrency with a separate 20 ms response delay. Over ten batches of six GETs from one VU, both k6-rs and k6 reached six requests in flight (median 21.5 ms and 21 ms per batch). Before [#28](https://github.com/huskercane/k6-rs/issues/28), k6-rs reached two (64 ms). Timings and connection counts can vary with scheduling.
 
 ## Current Counts
 

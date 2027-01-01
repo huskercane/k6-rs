@@ -1,8 +1,111 @@
-# k6-rs
+# k6-rs – Rust load testing for k6 JavaScript scripts
 
-A Rust load testing tool with partial k6 compatibility, designed for long-duration soak tests with bounded VU and HTTP concurrency.
+k6-rs is an independent load testing tool written in Rust. It runs a subset of [Grafana k6](https://github.com/grafana/k6) JavaScript scripts with QuickJS. It targets long-running soak tests by limiting virtual users (VUs), concurrent HTTP requests and buffered response data.
 
-Existing k6 scripts may need changes. See [Compatibility status](#compatibility-status) for current runtime limitations.
+**Early access.** [Compatibility is partial](#compatibility-status). Check your script and threshold results against Grafana k6 before using k6-rs to gate a deployment. This README tracks the source tree. The [v0.5.0 binaries](https://github.com/huskercane/k6-rs/releases/tag/v0.5.0) predate the [HTTP pooling changes](https://github.com/huskercane/k6-rs/pull/27).
+
+[Documentation](https://huskercane.github.io/k6-rs/) · [Installation](#installation) · [Benchmarks](#what-we-measured) · [CLI reference](#cli-reference) · [Discussions](https://github.com/huskercane/k6-rs/discussions)
+
+## Quick Start
+
+Install with [Homebrew](https://github.com/huskercane/homebrew-tap) or [download a binary](#pre-built-binaries) for Linux, macOS or Windows.
+
+```bash
+brew install huskercane/tap/k6-rs
+```
+
+Save this [offline example](examples/quickstart.js) as `quickstart.js` in an empty directory. Two VUs share six iterations, each checking a cart total without contacting a server. Use a trusted directory because k6-rs can [run commands from local `.env` files](#secret-provider-integration-cmd-prefix).
+
+```js
+import { check, sleep } from 'k6';
+
+export const options = { vus: 2, iterations: 6 };
+
+export default function () {
+  const cart = JSON.parse('{"items":[12,8],"total":20}');
+  check(cart, {
+    'cart total matches': (c) => c.items[0] + c.items[1] === c.total,
+  });
+  sleep(0.1);
+}
+```
+
+```bash
+k6-rs run quickstart.js
+```
+
+Expect **6 completed iterations and 6 passing checks**. To compare with Grafana k6, run `k6 run --no-usage-report quickstart.js`. For an existing script, start with a small workload against a service you have permission to test.
+
+## k6-rs vs Grafana k6
+
+| When you try an existing k6 script | What to check in k6-rs |
+| --- | --- |
+| Workload | Set `iterations` or `duration` explicitly. With neither set, k6-rs can run for ten seconds where k6 runs one iteration. |
+| Script inputs | Pass variables with `-e NAME=value`. k6-rs uses QuickJS and supports a [subset of k6 modules](#modules). |
+| Results | Compare checks, request counts and exit codes. Some [thresholds](https://github.com/huskercane/k6-rs/issues/21) can produce a different verdict. |
+| Long runs | Track generator memory alongside delivered requests. Memory use depends on the workload and can [grow with distinct tag values](https://github.com/huskercane/k6-rs/issues/22). |
+
+[Read the comparison](https://huskercane.github.io/k6-rs/comparison/) · [Plan a soak test](https://huskercane.github.io/k6-rs/soak-testing/) · [Read the project blog](https://huskercane.github.io/k6-rs/blog/)
+
+## Share feedback
+
+- [Tell us how your first run went](https://github.com/huskercane/k6-rs/issues/new?template=feedback.yml), including what worked.
+- [Report a difference from k6](https://github.com/huskercane/k6-rs/issues/new?template=compatibility.yml) with a small script, versions and the results you expected.
+- [Request a feature](https://github.com/huskercane/k6-rs/issues/new?template=feature.yml) or [ask a question in Discussions](https://github.com/huskercane/k6-rs/discussions).
+
+Remove private endpoints, credentials and sensitive data from scripts and output before posting.
+
+## Installation
+
+### Pre-built Binaries
+
+Download the archive for your platform from [Releases](https://github.com/huskercane/k6-rs/releases/latest). Extract `k6-rs` or `k6-rs.exe` to a folder on your `PATH`.
+
+| Platform | Asset |
+|----------|-------|
+| Linux x86_64 | `k6-rs-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 | `k6-rs-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS x86_64 | `k6-rs-<version>-x86_64-apple-darwin.tar.gz` |
+| macOS ARM64 (Apple Silicon) | `k6-rs-<version>-aarch64-apple-darwin.tar.gz` |
+| Windows x86_64 | `k6-rs-<version>-x86_64-pc-windows-msvc.zip` |
+
+For example, on Linux x86_64, download v0.5.0 and run the binary from the current directory.
+
+```bash
+VERSION=v0.5.0
+ARCHIVE="k6-rs-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+curl -fLO "https://github.com/huskercane/k6-rs/releases/download/${VERSION}/${ARCHIVE}"
+tar xzf "$ARCHIVE"
+./k6-rs --help
+```
+
+### Install with Cargo
+
+To install the CLI from the default branch, use [Rust](https://rustup.rs/) and a C compiler.
+
+```bash
+cargo install --locked --git https://github.com/huskercane/k6-rs --bin k6-rs k6-rs
+```
+
+### Build from Source
+
+With rustup, the checkout selects Rust 1.99.1 from `rust-toolchain.toml`. The `--locked` flag uses the dependency versions in `Cargo.lock`.
+
+```bash
+git clone https://github.com/huskercane/k6-rs.git
+cd k6-rs
+cargo build --release --locked
+./target/release/k6-rs run examples/quickstart.js
+```
+
+### Docker
+
+From the repository root, build the image locally and mount the examples read-only.
+
+```bash
+docker build -t k6-rs .
+docker run --rm --network none -v "$PWD/examples:/scripts:ro" k6-rs run /scripts/quickstart.js
+```
 
 ## What we measured
 
@@ -12,21 +115,19 @@ On macOS arm64, at 128 virtual users (VUs) making tiny loopback GETs, median pea
 
 Since that baseline, Hyper has moved to per-VU connection pools. The [issue #20 regression tests](TEST_PARITY.md#hyper-connection-reuse) passed 100 staggered scenario runs and 100,000 loopback GETs without missing or duplicate arrivals.
 
-**Before using k6-rs as a CI gate**, verify your script against upstream. We reproduced [incorrect threshold decisions](https://github.com/huskercane/k6-rs/issues/21) and [memory growth with distinct tag values](https://github.com/huskercane/k6-rs/issues/22). Choose an explicit iteration count or duration and pass script variables with `-e`. The default workload can run for ten seconds where k6 runs one iteration.
-
 [Reproduce the comparison](docs/benchmarks/2027-01-01/README.md#reproduce) · [Browse the probes](profiling/baseline/) · [Track compatibility](https://github.com/huskercane/k6-rs/issues/16)
 
 ## Why k6-rs?
 
 [k6](https://github.com/grafana/k6) provides the scripting model that k6-rs aims to support. Long soak tests need explicit resource limits, especially when the target slows down and requests remain in flight longer.
 
-k6-rs controls resource use through three mechanisms:
+Three limits help control resource use.
 
-1. **Bounded VU Pool** -- Each VU owns an isolated QuickJS runtime and a coroutine. Many VUs share Tokio loop threads. Arrival-rate executors drop iterations when no VU is available, tracking them as `dropped_iterations`. Each QuickJS heap has a 64 MiB limit; this is a limit, not an allocation at startup.
+1. **VU pool.** Each VU owns an isolated QuickJS runtime and a coroutine. Many VUs share Tokio loop threads. Arrival-rate executors drop iterations when no VU is available, tracking them as `dropped_iterations`. Each QuickJS heap can grow to 64 MiB without reserving that amount at startup.
 
-2. **Capped Response Buffers** -- The default HTTP client retains at most 10 MiB per response, or discards body data when `discardResponseBodies` is enabled. It drains the response to completion before returning the connection to the pool.
+2. **Response buffers.** The default HTTP client retains at most 10 MiB per response, or discards body data when `discardResponseBodies` is enabled. It drains the response to completion before returning the connection to the pool.
 
-3. **Bounded In-Flight Requests** -- A Tokio semaphore limits concurrent HTTP requests to twice each scenario's VU pool size.
+3. **In-flight requests.** A Tokio semaphore limits concurrent HTTP requests to twice each scenario's VU pool size.
 
 These limits do not guarantee a fixed process memory footprint or prevent every out-of-memory condition. Script data, metric cardinality, response buffers, and the configured number of VUs all affect memory use.
 
@@ -162,13 +263,17 @@ Use `--out json=file.json` for a stream of samples. Check the diagnostics sideca
 
 ### Networking Options
 
-The default Hyper client assigns one source address per VU round-robin from `localIPs` when configured. Each VU keeps up to `batchPerHost` idle connections per route (default 6) and `batch` total (default 20). A `null` value uses the default. With `batchPerHost: 0`, the pool retains up to two idle connections per route. With `batch: 0`, it keeps a finite limit of 20 per VU. Both preserve keep-alive. Idle connections expire after 30 seconds. `noVUConnectionReuse` closes idle connections after each iteration. `noConnectionReuse` disables reuse even within an iteration. The optional reqwest backend still uses a shared pool and does not implement `noVUConnectionReuse`.
+The default Hyper client assigns one source address per VU round-robin from `localIPs` when configured.
+
+Each VU keeps up to `batchPerHost` idle connections per route (default 6) and `batch` total (default 20). A `null` value uses the default. With `batchPerHost: 0`, the pool retains up to two idle connections per route. With `batch: 0`, it keeps a finite limit of 20 per VU. Both preserve keep-alive.
 
 The same two script options limit each `http.batch()` call, whatever the VU count: at most `batch` requests in flight in total and `batchPerHost` per host. A host is the hostname and port as written in the URL. Requests start in order, and as in k6 a request waiting for its host occupies one of the `batch` slots, so a busy host delays others only once its waiting requests fill `batch`. Waiting counts toward neither the request timeout nor its timings. `batchPerHost: 0` removes the per-host limit. `batch: 0` runs requests one at a time, where k6 v2.4.0 hangs. HTTP requests in `setup()`, `teardown()` and `handleSummary()` [currently fail](https://github.com/huskercane/k6-rs/issues/40).
 
+Idle connections expire after 30 seconds. `noVUConnectionReuse` closes idle connections after each iteration. `noConnectionReuse` disables reuse even within an iteration. The optional reqwest backend still uses a shared pool and does not implement `noVUConnectionReuse`.
+
 Both clients verify TLS certificates by default. Hyper warns when `insecureSkipTLSVerify` disables verification for a run. The optional reqwest backend requires verification and rejects that option at startup.
 
-Hyper pools connections by the original hostname even when several hosts map to one IP. Redirects keep authorization and cookie headers for the original hostname and its subdomains, even when the port or scheme changes. Only send credentials if you trust those destinations, including any HTTP downgrade. Other hosts lose these headers for the rest of the redirect chain. If a reused connection fails before response headers arrive, Hyper can try a fresh connection once for an idempotent request or a request that Hyper confirms was never dispatched. A dispatched POST is never automatically retried after a transport error.
+Hyper pools connections by the original hostname even when several hosts map to one IP. On redirects, Hyper retains `Authorization` and `Cookie` headers for the original hostname and its subdomains, even when the port or scheme changes. Only send credentials if you trust those destinations, including any HTTP downgrade. Other hosts lose these headers for the rest of the redirect chain. If a reused connection fails before response headers arrive, Hyper can try a fresh connection once for an idempotent request or a request that Hyper confirms was never dispatched. A dispatched POST is never automatically retried after a transport error.
 
 Other settings include `tlsVersion`, `maxRedirects`, `userAgent`, `hosts`, `blacklistIPs`, `blockHostnames`, `httpDebug` and `localIPs`. Set `HTTP_PROXY` or `HTTPS_PROXY` to use a proxy.
 
@@ -183,143 +288,11 @@ Other settings include `tlsVersion`, `maxRedirects`, `userAgent`, `hosts`, `blac
 - Extension system via `k6/x/` (loads from `extensions/` directory)
 - Ctrl+C graceful shutdown
 
-## Installation
-
-### Pre-built Binaries
-
-Download the latest release for your platform from the [Releases page](https://github.com/huskercane/k6-rs/releases/latest):
-
-| Platform | Asset |
-|----------|-------|
-| Linux x86_64 | `k6-rs-<version>-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux ARM64 | `k6-rs-<version>-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS x86_64 | `k6-rs-<version>-x86_64-apple-darwin.tar.gz` |
-| macOS ARM64 (Apple Silicon) | `k6-rs-<version>-aarch64-apple-darwin.tar.gz` |
-| Windows x86_64 | `k6-rs-<version>-x86_64-pc-windows-msvc.zip` |
-
-```bash
-# Example: Linux x86_64, replace VERSION with the tag (e.g. v0.1.0)
-VERSION=v0.1.0
-curl -LO "https://github.com/huskercane/k6-rs/releases/download/${VERSION}/k6-rs-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-tar xzf "k6-rs-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-sudo mv k6-rs /usr/local/bin/
-```
-
-### Build from Source
-
-Install Rust using [rustup](https://rustup.rs/). The repository pins Rust 1.99.1
-in `rust-toolchain.toml`; rustup selects and installs this toolchain automatically.
-The committed `Cargo.lock` records the dependency versions used for validation;
-use `--locked` to keep builds on those versions.
-
-```bash
-cargo build --release --locked
-# Binary at target/release/k6-rs
-```
-
-### Profiling (CPU flame graphs)
-
-> **The `http_bridge` Criterion bench no longer exists** — it benchmarked the
-> sync execution path and was deleted with it (#6, commit `8acaa1f`). Stale
-> `http_bridge-*` executables may still sit in `target/release/deps`; every
-> one of them predates the coroutine runtime, so profiling them measures dead
-> code. Delete them (`rm target/release/deps/http_bridge-*`) rather than let
-> a "pick the newest executable" workflow silently profile one.
-
-Profile the CLI itself. Build with frame pointers so `perf` can unwind
-userspace stacks — do NOT use `--call-graph dwarf`: perf's DWARF mode
-snapshots at most 64 KB of stack per sample, and the coroutine VU stacks
-carry ~252 KB fat frames, so DWARF unwinding stops at the first frame and the
-flame graph loses all userspace attribution (leaf libc/kernel frames only).
-Frame-pointer walking has no such limit, and corosensei preserves the
-frame-pointer chain across coroutine switches. `CFLAGS` covers the QuickJS C
-objects. Changing `RUSTFLAGS` invalidates the build cache, so this rebuilds
-everything (and the next plain `cargo build` rebuilds again).
-
-```bash
-RUSTFLAGS="-C force-frame-pointers=yes" CFLAGS="-fno-omit-frame-pointer" \
-  cargo build --release
-```
-
-For apples-to-apples profiles across runs, use the canonical workload in
-`profiling/bench.js` — the CLI twin of the deleted bench: plain `http.get` of
-a tiny JSON body from a zero-latency local server, so the profile isolates
-fixed per-iteration overhead rather than target-server or network cost. Keep
-the script stable; vary VU count with `--vus` instead of editing it.
-
-```js
-// profiling/bench.js
-import http from 'k6/http';
-
-export const options = {
-  vus: 1,
-  duration: '60s',
-};
-
-const BASE = __ENV.K6_TEST_URL || 'http://127.0.0.1:8877';
-
-export default function () {
-  http.get(`${BASE}/`);
-}
-```
-
-Start the zero-latency target server (port 8877 by default; pass a port as
-the first argument and pass `-e K6_TEST_URL=http://127.0.0.1:PORT` to the runner):
-
-```bash
-cargo run --release -p k6-conformance --bin profiling_server &
-```
-
-Run the script under `perf` and render the flame graph:
-
-```bash
-perf record -F 997 -g --call-graph fp -o /tmp/k6rs.perf -- \
-  target/release/k6-rs run profiling/bench.js
-
-perf record -F 997 -g --call-graph fp -o /tmp/k6rs-1000vu.perf -- \
-  target/release/k6-rs run --vus 1000 --duration 60s profiling/bench.js
-
-~/.cargo/bin/flamegraph \
-  --perfdata /tmp/k6rs.perf \
-  --title 'k6-rs run: profiling/bench.js' \
-  -o flamegraph.svg
-```
-
-Expect one `[unknown]` frame at the base of each thread's stack (the libc
-thread trampoline — system libc is built without frame pointers). Frames
-above it resolve normally. If instead the graph is almost all kernel frames
-with only leaf libc symbols in userspace, the binary was built without
-`force-frame-pointers` — rebuild with the flags above. Thread names in the
-graph are truncated to 15 chars by perf.
-
-## Quick Start
-
-```js
-// simple_test.js
-import http from 'k6/http';
-import { check, sleep } from 'k6';
-
-export const options = {
-  vus: 10,
-  duration: '30s',
-};
-
-export default function () {
-  const res = http.get('https://test-api.example.com/health');
-  check(res, {
-    'status is 200': (r) => r.status === 200,
-  });
-  sleep(1);
-}
-```
-
-```bash
-k6-rs run simple_test.js
-```
-
 ## Example: Long-Duration Soak Test
 
-This example configures long-running arrival-rate scenarios against two API endpoints. Supply test credentials through `--env USERNAME=... --env TOKEN=...` or a `.env` file. It uses one test identity; distributing identities through `SharedArray` requires JavaScript bindings that are not yet implemented.
+This example runs two arrival-rate scenarios for **7 hours and 20 minutes**, reaching a combined target of 150 iterations per second. Replace both `api.example.com` URLs with endpoints you have permission to test. Start with shorter stages and lower rates to check capacity before running the full test.
+
+Supply test credentials through `--env USERNAME=... --env TOKEN=...` or a local `.env` file. This script uses one test identity. Distributing identities through `SharedArray` requires JavaScript bindings that are not yet implemented.
 
 ```js
 // soak_test.js
@@ -581,6 +554,81 @@ crates/
 
 The workspace includes unit tests, JS/runtime integration tests, and upstream conformance scenarios. Run `cargo test --workspace` for the Rust test suite. See [TEST_PARITY.md](TEST_PARITY.md) for conformance commands and coverage notes.
 
+### Profiling (CPU flame graphs)
+
+> **The `http_bridge` Criterion bench no longer exists** — it benchmarked the
+> sync execution path and was deleted with it (#6, commit `8acaa1f`). Stale
+> `http_bridge-*` executables may still sit in `target/release/deps`; every
+> one of them predates the coroutine runtime, so profiling them measures dead
+> code. Delete them (`rm target/release/deps/http_bridge-*`) rather than let
+> a "pick the newest executable" workflow silently profile one.
+
+Profile the CLI itself. Build with frame pointers so `perf` can unwind
+userspace stacks — do NOT use `--call-graph dwarf`: perf's DWARF mode
+snapshots at most 64 KB of stack per sample, and the coroutine VU stacks
+carry ~252 KB fat frames, so DWARF unwinding stops at the first frame and the
+flame graph loses all userspace attribution (leaf libc/kernel frames only).
+Frame-pointer walking has no such limit, and corosensei preserves the
+frame-pointer chain across coroutine switches. `CFLAGS` covers the QuickJS C
+objects. Changing `RUSTFLAGS` invalidates the build cache, so this rebuilds
+everything (and the next plain `cargo build` rebuilds again).
+
+```bash
+RUSTFLAGS="-C force-frame-pointers=yes" CFLAGS="-fno-omit-frame-pointer" \
+  cargo build --release
+```
+
+For apples-to-apples profiles across runs, use the canonical workload in
+`profiling/bench.js` — the CLI twin of the deleted bench: plain `http.get` of
+a tiny JSON body from a zero-latency local server, so the profile isolates
+fixed per-iteration overhead rather than target-server or network cost. Keep
+the script stable; vary VU count with `--vus` instead of editing it.
+
+```js
+// profiling/bench.js
+import http from 'k6/http';
+
+export const options = {
+  vus: 1,
+  duration: '60s',
+};
+
+const BASE = __ENV.K6_TEST_URL || 'http://127.0.0.1:8877';
+
+export default function () {
+  http.get(`${BASE}/`);
+}
+```
+
+Start the zero-latency target server (port 8877 by default; pass a port as
+the first argument and pass `-e K6_TEST_URL=http://127.0.0.1:PORT` to the runner):
+
+```bash
+cargo run --release -p k6-conformance --bin profiling_server &
+```
+
+Run the script under `perf` and render the flame graph:
+
+```bash
+perf record -F 997 -g --call-graph fp -o /tmp/k6rs.perf -- \
+  target/release/k6-rs run profiling/bench.js
+
+perf record -F 997 -g --call-graph fp -o /tmp/k6rs-1000vu.perf -- \
+  target/release/k6-rs run --vus 1000 --duration 60s profiling/bench.js
+
+~/.cargo/bin/flamegraph \
+  --perfdata /tmp/k6rs.perf \
+  --title 'k6-rs run: profiling/bench.js' \
+  -o flamegraph.svg
+```
+
+Expect one `[unknown]` frame at the base of each thread's stack (the libc
+thread trampoline — system libc is built without frame pointers). Frames
+above it resolve normally. If instead the graph is almost all kernel frames
+with only leaf libc symbols in userspace, the binary was built without
+`force-frame-pointers` — rebuild with the flags above. Thread names in the
+graph are truncated to 15 chars by perf.
+
 ## License
 
-AGPL-3.0
+[AGPL-3.0-only](LICENSE)

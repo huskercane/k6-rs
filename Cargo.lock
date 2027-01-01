@@ -1308,10 +1308,12 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bytes",
  "crossbeam-queue",
  "hdrhistogram",
  "md-5",
  "parking_lot",
+ "reqwest",
  "serde",
  "serde_json",
  "time",
@@ -1376,6 +1378,7 @@ dependencies = [
  "k6-js",
  "serde_json",
  "tempfile",
+ "time",
  "tokio",
  "tokio-util",
 ]

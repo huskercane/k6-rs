@@ -129,7 +129,7 @@ Three limits help control resource use.
 
 3. **In-flight requests.** A Tokio semaphore limits concurrent HTTP requests to twice each scenario's VU pool size.
 
-These limits do not guarantee a fixed process memory footprint or prevent every out-of-memory condition. Script data, metric cardinality, response buffers, and the configured number of VUs all affect memory use.
+These limits do not guarantee a fixed process memory footprint or prevent every out-of-memory condition. Script data, response buffers, queued output samples, and the configured number of VUs all affect memory use. Metrics use memory per metric and per threshold, not per tag value.
 
 ## Implementation Highlights
 
@@ -247,11 +247,11 @@ export default function () {
 Run it with `cargo run --release -p k6-rs -- run ramp.js`. The stages control VUs automatically during a single run; this example does not provide external runtime control. There is no v2.0.0-compatible REST scaling example because that capability was removed upstream.
 
 ### Protocols
-- **HTTP** -- GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, `batch()`, `asyncRequest()`, `expectedStatuses()`, CookieJar, cookies param, timeout, `.json()` with dotpath
+- **HTTP** -- any valid method except CONNECT, `batch()`, `asyncRequest()`, `expectedStatuses()`, CookieJar, cookies param, timeout, `.json()` with dotpath
 - **WebSocket** (`k6/ws`) -- `connect()`, Socket with `send`/`close`/`ping`/`on`, interval/timeout timers
 - **gRPC** (`k6/net/grpc`) -- `Client` with `connect`/`invoke`/`close`, status codes
 
-Unsupported methods can be sent as GET, and redirect hops can be undercounted. See [HTTP fidelity](https://github.com/huskercane/k6-rs/issues/23).
+HTTP metrics count each redirect hop as its own request, with its own method, status, URL, bytes and timings. `http_req_duration` is sending + waiting + receiving, without connection setup. Invalid methods fail without sending anything. The fallback reqwest client cannot time connection setup separately and reports it as waiting.
 
 ### Modules
 Module implementations include `k6/http`, `k6/ws`, `k6/net/grpc`, `k6/metrics`, `k6/crypto`, `k6/encoding`, `k6/execution`, `k6/html`, `k6/webcrypto`, `k6/experimental/csv`, `k6/experimental/fs`, `k6/experimental/streams`, and `k6/secrets`. Coverage varies by module; this list is not a claim of complete API parity.
@@ -259,7 +259,13 @@ Module implementations include `k6/http`, `k6/ws`, `k6/net/grpc`, `k6/metrics`, 
 ### Output Plugins
 Use `--out json=file.json` for a stream of samples. Check the diagnostics sidecar for dropped samples. CSV output records snapshots at scenario completion. The DuckDB option writes a CSV and a SQL loader.
 
-**InfluxDB and Prometheus delivery is incomplete.** The CLI accepts these destinations but discards the buffered samples without sending them. See [output delivery](https://github.com/huskercane/k6-rs/issues/24).
+Use `--out influxdb=http://user:password@host:8086/database` to send each sample to an InfluxDB 1.x `/write` endpoint during the test. The database must exist. Batches go out every second, or sooner when they fill up. Connection errors, timeouts and HTTP 408, 429 and 5xx are retried three times. After the test, k6-rs spends up to 30 seconds delivering what is left. Up to 1,048,576 samples can wait in memory; change this with `--out-buffer-size`.
+
+If an output loses data, k6-rs prints how much and why, and exits with code 1. Failed thresholds (99) and aborted runs (103) keep their own codes. The JSON output is an exception: samples it drops because its queue is full are reported as a warning and in the diagnostics sidecar, and do not change the exit code.
+
+CSV and DuckDB outputs keep at most 1,000 tagged series. Samples past that limit are added up per metric in a series tagged `k6rs_overflow:true`, with a warning at the end. The limit does not affect thresholds, the summary, or the json and influxdb outputs.
+
+Prometheus is not supported. `--out prometheus=...` and `--out experimental-prometheus-rw=...` are rejected before the test starts.
 
 ### Networking Options
 
@@ -424,8 +430,9 @@ k6-rs run [OPTIONS] <SCRIPT>
 ### Output
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--out` | `-o` | File outputs (repeatable) include `json=`, `csv=` and `duckdb=` |
-| `--influxdb` | | Accepted, but does not deliver metrics |
+| `--out` | `-o` | Output (repeatable): `json=`, `csv=`, `duckdb=` or `influxdb=` |
+| `--influxdb` | | Shorthand for `--out influxdb=URL` |
+| `--out-buffer-size` | | Samples each json or influxdb output may queue (default 1,048,576) |
 | `--summary-export` | | Export end-of-test summary as JSON |
 
 ### HTTP & Networking

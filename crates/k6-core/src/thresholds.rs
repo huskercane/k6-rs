@@ -254,210 +254,9 @@ fn metric_names_match(threshold_key: &str, stored: &str) -> bool {
     }
 }
 
-/// CG-3: stored entry's tag set is a SUPERSET of the threshold's. Used as
-/// a fallback when canonical equality misses — a threshold targeting
-/// `name{a:1}` aggregates across all stored entries with `a:1` regardless
-/// of which other tags they carry. Mirrors the live-read semantics in
-/// `MetricsRegistry::counter_get` etc.
-fn stored_is_subset_match(threshold_key: &str, stored: &str) -> bool {
-    let Ok(q) = MetricSelector::parse(threshold_key) else {
-        return false;
-    };
-    let Ok(s) = MetricSelector::parse(stored) else {
-        return false;
-    };
-    if s.name != q.name {
-        return false;
-    }
-    q.tags.iter().all(|(k, v)| s.tags.get(k) == Some(v))
-}
-
-/// Result of a subset-merge over snapshot trends for a threshold target.
-/// Bundles the merged primitives (count/sum/min/max) AND either a merged
-/// histogram or precomputed-stats fallback so the threshold evaluator can
-/// answer arbitrary `p(x)` queries even on hand-constructed snapshots that
-/// don't carry histograms (only precomputed `TrendStats`).
-struct MergedTrend {
-    count: u64,
-    avg: f64,
-    min: f64,
-    max: f64,
-    /// Merged HDR histogram across subset matches that supplied one.
-    /// `None` (or empty) means no match exposed a histogram — fall back
-    /// to the precomputed fields below for percentile answers.
-    histogram: Option<hdrhistogram::Histogram<u64>>,
-    /// Precomputed percentile stats from the first subset match — used
-    /// when the merged histogram is unavailable/empty. Preserves the
-    /// "hand-built snapshot with stats-only entries" case (legacy
-    /// threshold tests + the engine's own snapshot construction before
-    /// CG-pre P0 wired histograms into every TrendStats slot).
-    fallback_med: f64,
-    fallback_p90: f64,
-    fallback_p95: f64,
-    fallback_p99: f64,
-}
-
-/// CG-3: subset-merge over snapshot trends. Returns `None` if no stored
-/// entry has tags that are a superset of the threshold's.
-fn merged_trend_for_threshold(
-    threshold_key: &str,
-    snapshot: &MetricsSnapshot,
-) -> Option<MergedTrend> {
-    let mut count: u64 = 0;
-    let mut sum: f64 = 0.0;
-    let mut min = f64::MAX;
-    let mut max = f64::MIN;
-    let mut hist: Option<hdrhistogram::Histogram<u64>> = None;
-    let mut fallback: Option<crate::metrics::TrendStats> = None;
-    for (stored, stats) in &snapshot.trends {
-        if !stored_is_subset_match(threshold_key, stored) {
-            continue;
-        }
-        if fallback.is_none() {
-            fallback = Some(stats.clone());
-        }
-        count += stats.count;
-        sum += stats.avg * stats.count as f64;
-        if stats.min < min {
-            min = stats.min;
-        }
-        if stats.max > max {
-            max = stats.max;
-        }
-        if let Some(h) = snapshot.trend_histograms.get(stored) {
-            match hist.as_mut() {
-                Some(m) => {
-                    let _ = m.add(h);
-                }
-                None => hist = Some(h.clone()),
-            }
-        }
-    }
-    let fb = fallback?; // None if no subset-match found
-    let avg = if count > 0 { sum / count as f64 } else { 0.0 };
-    Some(MergedTrend {
-        count,
-        avg,
-        min: if min == f64::MAX { 0.0 } else { min },
-        max: if max == f64::MIN { 0.0 } else { max },
-        histogram: hist,
-        fallback_med: fb.med,
-        fallback_p90: fb.p90,
-        fallback_p95: fb.p95,
-        fallback_p99: fb.p99,
-    })
-}
-
-/// CG-3: same subset semantics for counters. Returns (value, rate) or None.
-fn merged_counter_for_threshold(
-    threshold_key: &str,
-    snapshot: &MetricsSnapshot,
-) -> Option<(u64, f64)> {
-    let mut value: u64 = 0;
-    let mut rate: f64 = 0.0;
-    let mut had = false;
-    for (stored, v, r) in &snapshot.counters {
-        if !stored_is_subset_match(threshold_key, stored) {
-            continue;
-        }
-        had = true;
-        value += *v;
-        rate += *r;
-    }
-    if had { Some((value, rate)) } else { None }
-}
-
-/// CG-3: same subset semantics for rates. Returns (rate, passes, total).
-fn merged_rate_for_threshold(
-    threshold_key: &str,
-    snapshot: &MetricsSnapshot,
-) -> Option<(f64, u64, u64)> {
-    let mut passes: u64 = 0;
-    let mut total: u64 = 0;
-    let mut had = false;
-    for (stored, _r, p, t) in &snapshot.rates {
-        if !stored_is_subset_match(threshold_key, stored) {
-            continue;
-        }
-        had = true;
-        passes += *p;
-        total += *t;
-    }
-    if !had {
-        return None;
-    }
-    let rate = if total > 0 {
-        passes as f64 / total as f64
-    } else {
-        0.0
-    };
-    Some((rate, passes, total))
-}
-
 fn resolve_stat(metric: &str, stat: &ThresholdStat, snapshot: &MetricsSnapshot) -> f64 {
-    // CG-3: subset-merge across every stored entry whose tags are a
-    // non-strict superset of the threshold's tags. The canonical-equal
-    // entry (when present) is naturally one of the matches, so it's
-    // included in the merge — earlier versions skipped subset-merge
-    // when an exact match existed, which under-counted mixed-cardinality
-    // storage (e.g. both `name{a:1}` and `name{a:1,b:2}` stored, threshold
-    // on `name{a:1}` ignored the second series). The merge below picks
-    // up both.
-    let pre_synth_trend = merged_trend_for_threshold(metric, snapshot);
-    let pre_synth_counter = merged_counter_for_threshold(metric, snapshot);
-    let pre_synth_rate = merged_rate_for_threshold(metric, snapshot);
-
-    // Synthesized trend (subset merge) handled first. Percentile queries
-    // prefer the merged HDR histogram when one is available (gives
-    // arbitrary p(x) without snapping to the four precomputed
-    // percentiles); fall back to precomputed fields when no match in the
-    // subset carried a histogram — preserves the engine's own legacy
-    // snapshot shape and the hand-constructed threshold-test fixtures.
-    if let Some(synth) = pre_synth_trend.as_ref() {
-        let percentile_from = |p: f64| -> f64 {
-            if let Some(h) = synth.histogram.as_ref() {
-                if h.len() > 0 {
-                    let q = (p / 100.0).clamp(0.0, 1.0);
-                    return h.value_at_quantile(q) as f64 / 1000.0;
-                }
-            }
-            if (p - 50.0).abs() < 0.5 {
-                synth.fallback_med
-            } else if (p - 90.0).abs() < 0.5 {
-                synth.fallback_p90
-            } else if (p - 95.0).abs() < 0.5 {
-                synth.fallback_p95
-            } else if (p - 99.0).abs() < 0.5 {
-                synth.fallback_p99
-            } else {
-                synth.fallback_p95
-            }
-        };
-        return match stat {
-            ThresholdStat::Avg => synth.avg,
-            ThresholdStat::Min => synth.min,
-            ThresholdStat::Max => synth.max,
-            ThresholdStat::Med => percentile_from(50.0),
-            ThresholdStat::Percentile(p) => percentile_from(*p),
-            ThresholdStat::Count => synth.count as f64,
-            ThresholdStat::Value => synth.avg,
-            _ => synth.avg,
-        };
-    }
-    if let Some((value, rate)) = pre_synth_counter {
-        return match stat {
-            ThresholdStat::Count | ThresholdStat::Value => value as f64,
-            ThresholdStat::Rate => rate,
-            _ => value as f64,
-        };
-    }
-    if let Some((rate, _passes, total)) = pre_synth_rate {
-        return match stat {
-            ThresholdStat::Rate | ThresholdStat::Value => rate,
-            ThresholdStat::Count => total as f64,
-            _ => rate,
-        };
-    }
+    // The registry aggregates a series for every threshold key, so exactly one
+    // entry answers. Entries overlap (`m` contains `m{a:1}`): never add them up.
 
     // Check if it's a trend metric. Selector-aware match: tag-order or
     // whitespace differences between threshold key and storage key no
@@ -615,6 +414,7 @@ mod tests {
         MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
             group_tree: crate::metrics::GroupSnapshot::default(),
+            tagged: Default::default(),
             counters: vec![
                 ("http_reqs".to_string(), 1000, 100.0),
                 ("iterations".to_string(), 500, 50.0),
@@ -890,6 +690,7 @@ mod tests {
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
             group_tree: crate::metrics::GroupSnapshot::default(),
+            tagged: Default::default(),
             counters: vec![],
             gauges: vec![],
             rates: vec![],
@@ -939,91 +740,40 @@ mod tests {
         assert!(results.all_passed(), "whitespace tolerance must work too");
     }
 
+    /// An untagged threshold used to add the metric's total to its tagged
+    /// series, which doubled every count and per-second rate.
     #[test]
-    fn threshold_targets_full_tag_combination_after_cg3() {
-        // CG-3 bug fix on real data: before CG-3, a sample tagged with
-        // {a:1,b:2} was decomposed into independent single-tag submetrics
-        // `name{a:1}` and `name{b:2}`. A threshold targeting the full
-        // combination `name{a:1,b:2}` would silently miss (lookup returns
-        // 0). After CG-3, storage keys by the canonical full-tag form,
-        // snapshot derivation passes it through, and the threshold finds
-        // its target with correct stats.
+    fn overlapping_series_are_not_added_up() {
         use crate::metrics::MetricsRegistry;
-        let reg = MetricsRegistry::new();
-        let mut tags = std::collections::BTreeMap::new();
-        tags.insert("a".to_string(), "1".to_string());
-        tags.insert("b".to_string(), "2".to_string());
-        // 100 samples in [1..=100] ms — avg ≈ 50.5, count = 100.
-        for ms in 1..=100 {
-            reg.trend_add_with_tags("name", ms as f64, &tags);
+        let thresholds: HashMap<_, _> = [
+            ("name", "count==8"),
+            ("name", "rate==4"),
+            ("name{a:1}", "count==7"),
+            ("name{b:2, a:1}", "count==3"),
+            ("name{c:3}", "count==0"),
+        ]
+        .into_iter()
+        .fold(HashMap::new(), |mut map, (metric, expression)| {
+            map.entry(metric.to_string())
+                .or_insert_with(Vec::new)
+                .push(Threshold::from_expression(expression));
+            map
+        });
+        // The result must not depend on whether an output wants tagged series.
+        for tagged_series_limit in [0, 1, 100] {
+            let reg = MetricsRegistry::with_series(
+                thresholds.keys().map(String::as_str),
+                tagged_series_limit,
+            );
+            let tag = |k: &str, v: &str| (k.to_string(), v.to_string());
+            reg.counter_add_tagged("name", 4, &[tag("a", "1")]);
+            reg.counter_add_tagged("name", 3, &[tag("a", "1"), tag("b", "2")]);
+            reg.counter_add("name", 1);
+            for snapshot in [reg.snapshot(2.0), reg.snapshot_with_tagged_series(2.0)] {
+                let results = evaluate(&thresholds, &snapshot);
+                assert!(results.all_passed(), "{results:?}");
+            }
         }
-        let snapshot = reg.snapshot(1.0);
-
-        let mut thresholds = HashMap::new();
-        thresholds.insert(
-            "name{a:1,b:2}".to_string(),
-            vec![
-                Threshold::from_expression("count>0"),
-                Threshold::from_expression("avg<60"),
-            ],
-        );
-        let results = evaluate(&thresholds, &snapshot);
-        assert!(
-            results.all_passed(),
-            "full-tag threshold must find its target after CG-3; got {results:?}"
-        );
-        // The avg threshold's actual_value reads from the merged
-        // pass-through entry, not a stale 0.0.
-        let avg_result = results
-            .results
-            .iter()
-            .find(|r| r.expression == "avg<60")
-            .unwrap();
-        assert!(
-            (avg_result.actual_value - 50.5).abs() < 1.0,
-            "avg ≈ 50.5 for 1..=100, got {}",
-            avg_result.actual_value
-        );
-    }
-
-    #[test]
-    fn threshold_subset_merges_across_exact_and_superset_stored_entries() {
-        // CG-3 follow-up bug: when storage holds BOTH an exact-match entry
-        // and a wider-cardinality superset (e.g. `name{a:1}` and
-        // `name{a:1,b:2}`), a threshold on `name{a:1}` must aggregate
-        // across both — the second's tags are a superset of the query's.
-        // Earlier resolve_stat skipped subset-merge if any canonical-equal
-        // entry existed, undercounting mixed-cardinality data.
-        use crate::metrics::MetricsRegistry;
-        let reg = MetricsRegistry::new();
-        let mut one_tag = std::collections::BTreeMap::new();
-        one_tag.insert("a".to_string(), "1".to_string());
-        for _ in 0..5 {
-            reg.counter_add_with_tags("name", 1, &one_tag); // → name{a:1}
-        }
-        let mut two_tag = std::collections::BTreeMap::new();
-        two_tag.insert("a".to_string(), "1".to_string());
-        two_tag.insert("b".to_string(), "2".to_string());
-        for _ in 0..3 {
-            reg.counter_add_with_tags("name", 1, &two_tag); // → name{a:1,b:2}
-        }
-        let snapshot = reg.snapshot(1.0);
-
-        let mut thresholds = HashMap::new();
-        thresholds.insert(
-            "name{a:1}".to_string(),
-            vec![Threshold::from_expression("count==8")], // 5 + 3
-        );
-        let results = evaluate(&thresholds, &snapshot);
-        assert!(
-            results.all_passed(),
-            "threshold must subset-merge across exact + superset stored entries; got {results:?}"
-        );
-        assert!(
-            (results.results[0].actual_value - 8.0).abs() < 0.01,
-            "expected count=8 (5 exact + 3 superset), got {}",
-            results.results[0].actual_value
-        );
     }
 
     #[test]
@@ -1037,6 +787,7 @@ mod tests {
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
             group_tree: crate::metrics::GroupSnapshot::default(),
+            tagged: Default::default(),
             counters: vec![],
             gauges: vec![],
             rates: vec![],
@@ -1326,6 +1077,7 @@ mod tests {
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
             group_tree: crate::metrics::GroupSnapshot::default(),
+            tagged: Default::default(),
             counters: vec![],
             gauges: vec![],
             rates: vec![],

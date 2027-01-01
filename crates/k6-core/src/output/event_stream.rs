@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use anyhow::Context;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -219,6 +220,24 @@ impl std::fmt::Debug for DropState {
 }
 
 impl EventSink {
+    /// A sink and the queue it fills. The queue closes once every clone of the
+    /// sink is gone.
+    pub(crate) fn channel(capacity: usize) -> (Self, mpsc::Receiver<SinkEvent>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let sink = Self {
+            tx,
+            def_state: Arc::new(Mutex::new(DefState::default())),
+            drop_state: Arc::new(DropState::new(capacity)),
+        };
+        (sink, rx)
+    }
+
+    /// Reads the number of dropped samples without keeping the queue open.
+    pub(crate) fn drop_counter(&self) -> impl Fn() -> u64 + Send + use<> {
+        let drop_state = Arc::clone(&self.drop_state);
+        move || drop_state.inner.lock().total
+    }
+
     /// Producer entry point. Two-step:
     ///   1. Ensure the def is queued (mutex on `DefState`).
     ///   2. Try-send the Point on the bounded channel.
@@ -303,27 +322,17 @@ struct PointEnvelopeData<'a> {
 /// `MetricsRegistry` and awaits `handle` at stop. Drops on `EventSink` are
 /// counted internally; the sidecar is written to `<stream_path>.diagnostics.json`
 /// by the writer task at shutdown.
-pub fn build(
-    stream_path: PathBuf,
-    capacity: usize,
-) -> std::io::Result<(EventSink, JoinHandle<std::io::Result<()>>)> {
-    let (tx, rx) = mpsc::channel::<SinkEvent>(capacity);
-    let def_state = Arc::new(Mutex::new(DefState::default()));
-    let drop_state = Arc::new(DropState::new(capacity));
-
-    let sink = EventSink {
-        tx,
-        def_state: Arc::clone(&def_state),
-        drop_state: Arc::clone(&drop_state),
-    };
-
-    let writer_def_state = Arc::clone(&def_state);
-    let writer_drop_state = Arc::clone(&drop_state);
+pub fn build(stream_path: PathBuf, capacity: usize) -> (EventSink, JoinHandle<anyhow::Result<()>>) {
+    let (sink, rx) = EventSink::channel(capacity);
+    let def_state = Arc::clone(&sink.def_state);
+    let drop_state = Arc::clone(&sink.drop_state);
     let handle = tokio::spawn(async move {
-        run_writer(rx, writer_def_state, writer_drop_state, stream_path).await
+        run_writer(rx, def_state, drop_state, &stream_path)
+            .await
+            .with_context(|| format!("writing {}", stream_path.display()))
     });
 
-    Ok((sink, handle))
+    (sink, handle)
 }
 
 /// Writer task body. Outer loop = one flush window (up to `FLUSH_INTERVAL` or
@@ -334,12 +343,12 @@ async fn run_writer(
     mut rx: mpsc::Receiver<SinkEvent>,
     def_state: Arc<Mutex<DefState>>,
     drop_state: Arc<DropState>,
-    stream_path: PathBuf,
+    stream_path: &std::path::Path,
 ) -> std::io::Result<()> {
     use std::io::Write;
     const BATCH_LIMIT: usize = 8192;
 
-    let stream_file = std::fs::File::create(&stream_path)?;
+    let stream_file = std::fs::File::create(stream_path)?;
     let mut writer = std::io::BufWriter::new(stream_file);
     let mut batch: Vec<SinkEvent> = Vec::with_capacity(BATCH_LIMIT);
 
@@ -380,7 +389,7 @@ async fn run_writer(
     drop(writer);
 
     let sidecar = drop_state.snapshot();
-    write_sidecar(&stream_path, &sidecar)?;
+    write_sidecar(stream_path, &sidecar)?;
     if sidecar.dropped_samples.total > 0 {
         eprintln!(
             "WARN: --out json: {} samples dropped due to sink overflow ({} distinct metrics affected). \
@@ -495,7 +504,7 @@ mod tests {
     #[tokio::test]
     async fn def_emitted_before_first_point_for_metric() {
         let path = tmp_stream_path("def_first");
-        let (sink, handle) = build(path.clone(), 256).unwrap();
+        let (sink, handle) = build(path.clone(), 256);
 
         for i in 0..5 {
             sink.try_record(SinkEvent {
@@ -549,7 +558,7 @@ mod tests {
     async fn def_never_dropped_under_sample_pressure() {
         let path = tmp_stream_path("def_under_pressure");
         // Tiny capacity to force drops.
-        let (sink, handle) = build(path.clone(), 4).unwrap();
+        let (sink, handle) = build(path.clone(), 4);
 
         // Push 10 distinct metric names, 100 samples each. Channel has
         // capacity 4 and writer is throttled by 200ms tick — many Points
@@ -598,7 +607,7 @@ mod tests {
     #[tokio::test]
     async fn drop_counters_track_per_metric() {
         let path = tmp_stream_path("per_metric_drops");
-        let (sink, handle) = build(path.clone(), 2).unwrap();
+        let (sink, handle) = build(path.clone(), 2);
 
         for _ in 0..50 {
             sink.try_record(SinkEvent {
@@ -637,7 +646,7 @@ mod tests {
     #[tokio::test]
     async fn peak_occupancy_records_high_water_mark() {
         let path = tmp_stream_path("peak");
-        let (sink, handle) = build(path.clone(), 64).unwrap();
+        let (sink, handle) = build(path.clone(), 64);
 
         // Burst 30 events synchronously, then sleep enough that the writer
         // drains them.
@@ -671,7 +680,7 @@ mod tests {
     #[tokio::test]
     async fn sidecar_written_with_diagnostics_at_stop() {
         let path = tmp_stream_path("sidecar_shape");
-        let (sink, handle) = build(path.clone(), 1024).unwrap();
+        let (sink, handle) = build(path.clone(), 1024);
         sink.try_record(SinkEvent {
             metric_name: "alpha".into(),
             metric_kind: MetricKind::Counter,
@@ -694,7 +703,7 @@ mod tests {
     #[tokio::test]
     async fn wire_format_matches_upstream_metric_event() {
         let path = tmp_stream_path("metric_shape");
-        let (sink, handle) = build(path.clone(), 16).unwrap();
+        let (sink, handle) = build(path.clone(), 16);
         sink.try_record(SinkEvent {
             metric_name: "http_req_duration".into(),
             metric_kind: MetricKind::Trend,
@@ -730,7 +739,7 @@ mod tests {
     #[tokio::test]
     async fn wire_format_matches_upstream_point_event() {
         let path = tmp_stream_path("point_shape");
-        let (sink, handle) = build(path.clone(), 16).unwrap();
+        let (sink, handle) = build(path.clone(), 16);
         let mut tags = BTreeMap::new();
         tags.insert("method".into(), "GET".into());
         tags.insert("status".into(), "200".into());

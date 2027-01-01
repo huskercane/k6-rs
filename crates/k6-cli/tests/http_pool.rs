@@ -328,7 +328,8 @@ export default function() {
                 .unwrap();
         }
     };
-    let (_, ()) = tokio::join!(run(&source, 4, 0), async {
+    // Four calls, each with a redirect hop.
+    let (_, ()) = tokio::join!(run(&source, 8, 0), async {
         timeout(Duration::from_secs(10), observe).await.unwrap();
     });
 }

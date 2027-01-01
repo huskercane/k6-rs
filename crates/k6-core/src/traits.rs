@@ -57,7 +57,10 @@ pub struct HttpRequest {
     pub timeout: Option<Duration>,
 }
 
-#[derive(Clone, Copy)]
+/// An HTTP request method. Methods are case-sensitive tokens, so `Other` keeps
+/// the script's spelling. It may hold an invalid token; clients must reject
+/// those before they open a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpMethod {
     Get,
     Post,
@@ -66,9 +69,44 @@ pub enum HttpMethod {
     Delete,
     Head,
     Options,
+    Other(Box<str>),
+}
+
+impl HttpMethod {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+            Self::Head => "HEAD",
+            Self::Options => "OPTIONS",
+            Self::Other(method) => method,
+        }
+    }
+}
+
+impl From<&str> for HttpMethod {
+    fn from(method: &str) -> Self {
+        match method {
+            // An empty method means GET, as in upstream k6.
+            "GET" | "" => Self::Get,
+            "POST" => Self::Post,
+            "PUT" => Self::Put,
+            "PATCH" => Self::Patch,
+            "DELETE" => Self::Delete,
+            "HEAD" => Self::Head,
+            "OPTIONS" => Self::Options,
+            other => Self::Other(other.into()),
+        }
+    }
 }
 
 /// Timing breakdown for an HTTP request (all in milliseconds).
+///
+/// `duration` is `sending + waiting + receiving`. Connection setup (`blocked`,
+/// `connecting`, `tls_handshaking`) is not part of it.
 #[derive(Debug, Clone, Default)]
 pub struct Timings {
     pub blocked: f64,
@@ -80,8 +118,50 @@ pub struct Timings {
     pub duration: f64,
 }
 
-/// An HTTP response returned to the JS layer.
+/// One request on the wire and what came of it. A script-level request makes
+/// one exchange per redirect hop, and each is measured as its own request.
+#[derive(Debug, Clone)]
+pub struct HttpExchange {
+    pub method: HttpMethod,
+    pub url: String,
+    /// Zero if the exchange failed.
+    pub status: u16,
+    pub timings: Timings,
+    pub data_sent: u64,
+    pub data_received: u64,
+}
+
+/// A request that got no final response, with the traffic it still caused.
+/// Clients return this inside `anyhow::Error`; callers downcast to account for it.
+#[derive(Debug)]
+pub struct HttpFailure {
+    /// Redirect hops that completed before the failure.
+    pub redirects: Vec<HttpExchange>,
+    /// The exchange that failed. `None` if the last hop completed and could
+    /// not be followed.
+    pub failed: Option<HttpExchange>,
+    pub error: anyhow::Error,
+}
+
+impl std::fmt::Display for HttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for HttpFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+/// An HTTP response returned to the JS layer. All fields except `redirects`
+/// describe the final exchange.
 pub struct HttpResponse {
+    /// The method of the final request, which a redirect may have changed.
+    pub method: HttpMethod,
+    /// Earlier hops, in the order they were sent.
+    pub redirects: Vec<HttpExchange>,
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: ResponseBody,

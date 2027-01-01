@@ -23,3 +23,5 @@ md-5 = { workspace = true }
 time = { workspace = true }
 parking_lot = { workspace = true }
 axum = { workspace = true }
+bytes = { workspace = true }
+reqwest = { workspace = true }

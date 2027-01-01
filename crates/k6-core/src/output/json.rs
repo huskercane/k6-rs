@@ -25,7 +25,7 @@ pub struct JsonOutput {
     path: PathBuf,
     capacity: usize,
     sink: Option<EventSink>,
-    writer_handle: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    writer_handle: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
 }
 
 impl JsonOutput {
@@ -45,10 +45,14 @@ impl JsonOutput {
 
 impl Output for JsonOutput {
     fn start(&mut self) -> anyhow::Result<()> {
-        let (sink, handle) = event_stream::build(self.path.clone(), self.capacity)?;
+        let (sink, handle) = event_stream::build(self.path.clone(), self.capacity);
         self.sink = Some(sink);
         self.writer_handle = Some(handle);
         Ok(())
+    }
+
+    fn uses_snapshots(&self) -> bool {
+        false
     }
 
     /// CG-6: snapshot-style emission is replaced by per-sample event
@@ -79,7 +83,7 @@ impl Output for JsonOutput {
         self.sink.clone()
     }
 
-    fn take_writer_handle(&mut self) -> Option<tokio::task::JoinHandle<std::io::Result<()>>> {
+    fn take_writer_handle(&mut self) -> Option<tokio::task::JoinHandle<anyhow::Result<()>>> {
         self.writer_handle.take()
     }
 }
@@ -88,7 +92,6 @@ impl Output for JsonOutput {
 mod tests {
     use super::*;
     use crate::metrics::MetricsRegistry;
-    use std::collections::BTreeMap;
     use std::io::BufRead;
 
     fn tmp_path(name: &str) -> PathBuf {
@@ -109,18 +112,21 @@ mod tests {
         let sink = Output::event_sink(&out).expect("sink available after start");
 
         let reg = MetricsRegistry::new();
-        reg.set_event_sink(sink).expect("first install");
+        reg.add_event_sink(sink);
 
-        let mut tags = BTreeMap::new();
-        tags.insert("status".into(), "200".into());
-        reg.counter_add_with_tags("http_reqs", 1, &tags);
-        reg.trend_add_with_tags("http_req_duration", 12.5, &tags);
+        // The sink gets values that the canonical series key could not represent.
+        let tags = [
+            ("status".to_string(), "200".to_string()),
+            ("query".to_string(), "a:1,b:2".to_string()),
+        ];
+        reg.counter_add_tagged("http_reqs", 1, &tags);
+        reg.trend_add_tagged("http_req_duration", 12.5, &tags);
 
         // Stop + clear registry's sender clone + await writer drain.
         // Same ordering invariant as main.rs: all EventSink clones must be
         // dropped before the writer's `rx.recv()` can return None.
         out.stop().unwrap();
-        reg.clear_event_sink();
+        reg.clear_event_sinks();
         let handle = Output::take_writer_handle(&mut out).unwrap();
         handle.await.unwrap().unwrap();
 
@@ -138,11 +144,9 @@ mod tests {
         assert_eq!(metric_defs.len(), 2, "two metric defs expected");
         assert_eq!(points.len(), 2, "two point events expected");
 
-        // Tag canonicalization: the storage key would be
-        // `http_reqs{status:200}` but the sink emits the base name with
-        // the tag as a structured field.
         for p in &points {
             assert_eq!(p["data"]["tags"]["status"], "200");
+            assert_eq!(p["data"]["tags"]["query"], "a:1,b:2");
         }
     }
 }

@@ -2,12 +2,25 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 
 use k6_core::config::TestConfig;
-use k6_core::traits::{HttpClient, HttpMethod, HttpRequest, HttpResponse, ResponseBody, Timings};
+use k6_core::traits::{HttpClient, HttpRequest, HttpResponse, ResponseBody};
+
+use crate::exchange::{
+    ExchangeTrace, OutgoingRequest, Phase, Redirector, Reply, Trace, wire_method,
+};
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_REDIRECTS: u32 = 10;
+
+/// `send` applies the timeout and follows redirects itself, because reqwest
+/// would hide the intermediate requests.
+fn base_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+}
 
 /// Production HTTP client backed by reqwest.
 ///
@@ -20,6 +33,7 @@ pub struct ReqwestHttpClient {
     local_ip_clients: Option<Arc<LocalIpPool>>,
     discard_response_bodies: bool,
     max_response_body_size: usize,
+    max_redirects: u32,
     http_debug: Option<String>,
     _should_throw: bool,
     blacklist_ips: Vec<ipnet::IpNet>,
@@ -42,16 +56,14 @@ impl LocalIpPool {
 impl ReqwestHttpClient {
     /// Create a client with just the discard option (backwards-compatible).
     pub fn new(discard_response_bodies: bool) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .pool_max_idle_per_host(100)
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        let client = base_builder().pool_max_idle_per_host(100).build()?;
 
         Ok(Self {
             client,
             local_ip_clients: None,
             discard_response_bodies,
             max_response_body_size: 10 * 1024 * 1024,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
             http_debug: None,
             _should_throw: false,
             blacklist_ips: Vec::new(),
@@ -61,7 +73,7 @@ impl ReqwestHttpClient {
     }
 
     fn client_builder(config: &TestConfig) -> reqwest::ClientBuilder {
-        let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
+        let mut builder = base_builder();
 
         // Connection reuse
         if config.no_connection_reuse {
@@ -73,15 +85,6 @@ impl ReqwestHttpClient {
         // User agent
         if let Some(ref ua) = config.user_agent {
             builder = builder.user_agent(ua.as_str());
-        }
-
-        // Max redirects
-        if let Some(max) = config.max_redirects {
-            if max == 0 {
-                builder = builder.redirect(reqwest::redirect::Policy::none());
-            } else {
-                builder = builder.redirect(reqwest::redirect::Policy::limited(max as usize));
-            }
         }
 
         // TLS version constraints
@@ -154,6 +157,7 @@ impl ReqwestHttpClient {
             local_ip_clients,
             discard_response_bodies: config.discard_response_bodies,
             max_response_body_size: 10 * 1024 * 1024,
+            max_redirects: config.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS),
             http_debug: config.http_debug.clone(),
             _should_throw: config.throw,
             blacklist_ips,
@@ -230,50 +234,54 @@ fn hostname_matches(host: &str, pattern: &str) -> bool {
 
 impl HttpClient for ReqwestHttpClient {
     async fn send(&self, req: HttpRequest) -> Result<HttpResponse> {
+        let timeout = req.timeout.unwrap_or(DEFAULT_TIMEOUT);
+        let mut trace = Trace::default();
+        // One deadline covers all redirect hops.
+        let result = match tokio::time::timeout(timeout, self.send_inner(req, &mut trace)).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!("request timed out after {timeout:?}")),
+        };
+        trace.conclude(result)
+    }
+}
+
+impl ReqwestHttpClient {
+    async fn send_inner(&self, req: HttpRequest, trace: &mut Trace) -> Result<Reply> {
+        // Use local IP pool client if configured, otherwise default client
+        let client = match &self.local_ip_clients {
+            Some(pool) => pool.next_client(),
+            None => &self.client,
+        };
+        let mut current = OutgoingRequest::from(req);
+        let mut redirector = Redirector::new(self.max_redirects);
+        loop {
+            let reply = self
+                .send_once(client, &current, trace.begin(&current))
+                .await?;
+            if !redirector.follow(&reply, &mut current)? {
+                return Ok(reply);
+            }
+            trace.redirected();
+        }
+    }
+
+    async fn send_once(
+        &self,
+        client: &reqwest::Client,
+        req: &OutgoingRequest,
+        trace: &mut ExchangeTrace,
+    ) -> Result<Reply> {
+        let method = wire_method(&req.method)?;
         // Check blacklist/block before sending
         self.check_blocked(&req.url)?;
+        self.debug_request(method.as_str(), &req.url, &req.headers);
 
-        let method_str = match req.method {
-            HttpMethod::Get => "GET",
-            HttpMethod::Post => "POST",
-            HttpMethod::Put => "PUT",
-            HttpMethod::Patch => "PATCH",
-            HttpMethod::Delete => "DELETE",
-            HttpMethod::Head => "HEAD",
-            HttpMethod::Options => "OPTIONS",
-        };
-
-        self.debug_request(method_str, &req.url, &req.headers);
-
-        let start = Instant::now();
-
-        // Use local IP pool client if configured, otherwise default client
-        let client = if let Some(ref pool) = self.local_ip_clients {
-            pool.next_client()
-        } else {
-            &self.client
-        };
-
-        let mut builder = match req.method {
-            HttpMethod::Get => client.get(&req.url),
-            HttpMethod::Post => client.post(&req.url),
-            HttpMethod::Put => client.put(&req.url),
-            HttpMethod::Patch => client.patch(&req.url),
-            HttpMethod::Delete => client.delete(&req.url),
-            HttpMethod::Head => client.head(&req.url),
-            HttpMethod::Options => client.request(reqwest::Method::OPTIONS, &req.url),
-        };
-
+        let mut builder = client.request(method, &req.url);
         for (key, value) in &req.headers {
             builder = builder.header(key.as_str(), value.as_str());
         }
-
-        if let Some(body) = req.body {
-            builder = builder.body(body);
-        }
-
-        if let Some(timeout) = req.timeout {
-            builder = builder.timeout(timeout);
+        if let Some(body) = &req.body {
+            builder = builder.body(body.clone());
         }
 
         // Materialize the request so we can count the bytes that go on the wire
@@ -284,9 +292,12 @@ impl HttpClient for ReqwestHttpClient {
         let request = builder.build()?;
         let data_sent = estimate_request_bytes(&request);
 
-        let send_start = Instant::now();
+        // reqwest cannot tell connecting and sending apart from waiting. The
+        // trace has no IO wrapper here, so it reports the whole interval as
+        // `waiting` and leaves the other phases at 0.
+        trace.enter(Phase::AwaitingResponse);
         let response = client.execute(request).await?;
-        let waiting_done = Instant::now();
+        trace.enter(Phase::Receiving);
 
         let status = response.status().as_u16();
         let headers: Vec<(String, String)> = response
@@ -294,54 +305,26 @@ impl HttpClient for ReqwestHttpClient {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
             .collect();
-        let url = response.url().to_string();
         // Compute response header bytes before consuming the body. Same shape
         // (status line + headers + blank line) as upstream's data_received scope.
-        let response_header_bytes = estimate_response_header_bytes(&response);
+        trace.add_bytes(data_sent, estimate_response_header_bytes(&response));
 
-        self.debug_response(status, &url, &headers);
+        self.debug_response(status, &req.url, &headers);
 
-        let body_bytes_len: u64;
         let body = if self.discard_response_bodies {
-            body_bytes_len = drain_response_body(response).await?;
+            trace.add_bytes(0, drain_response_body(response).await?);
             ResponseBody::Discarded
         } else {
-            let buffered = buffer_response_body(response, self.max_response_body_size).await?;
-            body_bytes_len = buffered.len() as u64;
+            let (buffered, received) =
+                buffer_response_body(response, self.max_response_body_size).await?;
+            trace.add_bytes(0, received);
             ResponseBody::Buffered(buffered)
         };
-        let data_received = response_header_bytes + body_bytes_len;
-
-        let receive_done = Instant::now();
-
-        // reqwest's high-level API exposes three observable points:
-        //   send_start   — just before builder.send().await
-        //   waiting_done — when .send().await? returns (response headers received)
-        //   receive_done — when body buffering finishes
-        // It does NOT separate "request bytes written" from "first response byte",
-        // so we cannot measure the `sending` phase here without dropping to
-        // hyper-level instrumentation. Until that lands, sending is reported as
-        // 0 and the (write + TTFB) interval is folded into `waiting`. This
-        // matches what reqwest can actually distinguish; the previous code
-        // computed `sending = send_start.elapsed()` AFTER receive_done, which
-        // made `sending` effectively equal to `duration` and inflated the
-        // http_req_sending trend by ~100x in the conformance harness.
-        let timings = Timings {
-            sending: 0.0,
-            waiting: waiting_done.duration_since(send_start).as_secs_f64() * 1000.0,
-            receiving: receive_done.duration_since(waiting_done).as_secs_f64() * 1000.0,
-            duration: start.elapsed().as_secs_f64() * 1000.0,
-            ..Default::default()
-        };
-
-        Ok(HttpResponse {
+        trace.complete(status);
+        Ok(Reply {
             status,
             headers,
             body,
-            timings,
-            url,
-            data_sent,
-            data_received,
         })
     }
 }
@@ -428,14 +411,16 @@ fn estimate_response_header_bytes(response: &reqwest::Response) -> u64 {
 async fn buffer_response_body(
     mut response: reqwest::Response,
     max_response_body_size: usize,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, u64)> {
     let mut body = Vec::with_capacity(max_response_body_size.min(16 * 1024));
+    let mut received = 0;
 
     while let Some(chunk) = response.chunk().await? {
+        received += chunk.len() as u64;
         append_capped_chunk(&mut body, &chunk, max_response_body_size);
     }
 
-    Ok(body)
+    Ok((body, received))
 }
 
 fn append_capped_chunk(buffer: &mut Vec<u8>, chunk: &[u8], cap: usize) {
@@ -451,6 +436,7 @@ fn append_capped_chunk(buffer: &mut Vec<u8>, chunk: &[u8], cap: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k6_core::traits::HttpMethod;
 
     #[test]
     fn hostname_match_exact() {
@@ -472,6 +458,7 @@ mod tests {
             local_ip_clients: None,
             discard_response_bodies: false,
             max_response_body_size: 10 * 1024 * 1024,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
             http_debug: None,
             _should_throw: false,
             blacklist_ips: Vec::new(),
@@ -494,6 +481,7 @@ mod tests {
             local_ip_clients: None,
             discard_response_bodies: false,
             max_response_body_size: 10 * 1024 * 1024,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
             http_debug: None,
             _should_throw: false,
             blacklist_ips: vec!["10.0.0.0/8".parse().unwrap()],

@@ -5,7 +5,9 @@ use rquickjs::{Array, Atom, Ctx, Function, IntoJs, JsLifetime, Object, Value};
 
 use k6_core::backpressure::Backpressure;
 use k6_core::metrics::BuiltinMetrics;
-use k6_core::traits::{HttpClient, HttpMethod, HttpRequest, HttpResponse, ResponseBody, Timings};
+use k6_core::traits::{
+    HttpClient, HttpExchange, HttpFailure, HttpRequest, HttpResponse, ResponseBody, Timings,
+};
 
 use crate::vu_sched::{
     AsyncMeta, BatchLimits, HostOp, OpDone, Shared, YielderPtr, run_batch_to_end,
@@ -363,18 +365,8 @@ pub(crate) fn build_http_request(
     } else {
         None
     };
-    let http_method = match method {
-        "GET" => HttpMethod::Get,
-        "POST" => HttpMethod::Post,
-        "PUT" => HttpMethod::Put,
-        "PATCH" => HttpMethod::Patch,
-        "DELETE" => HttpMethod::Delete,
-        "HEAD" => HttpMethod::Head,
-        "OPTIONS" => HttpMethod::Options,
-        _ => HttpMethod::Get,
-    };
     HttpRequest {
-        method: http_method,
+        method: method.into(),
         url,
         headers,
         body: body_bytes,
@@ -382,10 +374,35 @@ pub(crate) fn build_http_request(
     }
 }
 
-/// Turn a client `send` result into the `JsHttpResponse` the JS layer sees,
-/// recording metrics with the same tag/failure semantics as the sync path
-/// (CG-3 system+user tags, data_sent/received, status=0 on transport failure).
-/// Plain data in/out — no `Ctx` — so it can run inside the host fn's future.
+/// Record one request as sent on the wire, with its CG-3 system and user tags.
+/// The callback judges every redirect hop by its own status, as upstream does.
+fn record_exchange(
+    metrics: &BuiltinMetrics,
+    exchange: &HttpExchange,
+    user_tags: &[(String, String)],
+    response_callback: &ResponseCallback,
+) {
+    let expected = response_callback.expected(exchange.status);
+    let mut tags = Vec::with_capacity(user_tags.len() + 3);
+    tags.extend_from_slice(user_tags);
+    tags.push(("status".to_string(), exchange.status.to_string()));
+    tags.push(("method".to_string(), exchange.method.as_str().to_string()));
+    if let Some(expected) = expected {
+        tags.push(("expected_response".to_string(), expected.to_string()));
+    }
+    metrics.record_http_request_tagged_with_failure(
+        &exchange.timings,
+        expected.map(|ok| !ok),
+        &tags,
+    );
+    metrics.record_data_sent(exchange.data_sent);
+    metrics.record_data_received(exchange.data_received);
+}
+
+/// Turn a client `send` result into the `JsHttpResponse` the JS layer sees, and
+/// record metrics for every request it put on the wire (status 0 for one that
+/// got no response). Plain data in/out — no `Ctx` — so it can run inside the
+/// host fn's future.
 pub(crate) fn finish_http_response(
     result: anyhow::Result<HttpResponse>,
     method: &str,
@@ -393,69 +410,73 @@ pub(crate) fn finish_http_response(
     response_callback: &ResponseCallback,
     metrics: Option<&BuiltinMetrics>,
 ) -> JsHttpResponse {
+    let record = |exchange: &HttpExchange| {
+        if let Some(metrics) = metrics {
+            record_exchange(metrics, exchange, &user_tags, response_callback);
+        }
+    };
     match result {
-        Ok(mut resp) => {
-            if let Some(m) = metrics {
-                let expected = response_callback.expected(resp.status);
-                let mut all_tags: Vec<(String, String)> = user_tags.clone();
-                all_tags.push(("status".to_string(), resp.status.to_string()));
-                all_tags.push(("method".to_string(), method.to_string()));
-                if let Some(expected) = expected {
-                    all_tags.push(("expected_response".to_string(), expected.to_string()));
-                }
-                m.record_http_request_tagged_with_failure(
-                    &resp.timings,
-                    expected.map(|ok| !ok),
-                    &all_tags,
-                );
-                m.record_data_sent(resp.data_sent);
-                m.record_data_received(resp.data_received);
-            }
+        Ok(resp) => {
+            resp.redirects.iter().for_each(record);
+            let last = HttpExchange {
+                method: resp.method,
+                url: resp.url,
+                status: resp.status,
+                timings: resp.timings,
+                data_sent: resp.data_sent,
+                data_received: resp.data_received,
+            };
+            record(&last);
 
-            let body_str = match std::mem::replace(&mut resp.body, ResponseBody::Discarded) {
+            let body_str = match resp.body {
                 ResponseBody::Buffered(b) => String::from_utf8(b)
                     .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
                 ResponseBody::Discarded => String::new(),
             };
 
             JsHttpResponse {
-                status: resp.status,
+                status: last.status,
                 body: body_str,
                 headers: resp.headers,
-                timings: resp.timings,
-                url: resp.url,
+                timings: last.timings,
+                url: last.url,
                 error: String::new(),
                 error_code: 0,
             }
         }
         Err(e) => {
-            if let Some(m) = metrics
-                && !e.is::<crate::lifecycle::NotSent>()
-            {
-                let timings = Timings::default();
-                let expected = response_callback.expected(0);
-                let mut all_tags: Vec<(String, String)> = user_tags.clone();
-                all_tags.push(("status".to_string(), "0".to_string()));
-                all_tags.push(("method".to_string(), method.to_string()));
-                if let Some(expected) = expected {
-                    all_tags.push(("expected_response".to_string(), expected.to_string()));
+            let failed = match e.downcast_ref::<HttpFailure>() {
+                Some(failure) => {
+                    failure.redirects.iter().for_each(record);
+                    failure.failed.clone()
                 }
-                m.record_http_request_tagged_with_failure(
-                    &timings,
-                    expected.map(|ok| !ok),
-                    &all_tags,
-                );
+                None if e.is::<crate::lifecycle::NotSent>() => None,
+                // The client gave no details, for example because the request
+                // was interrupted.
+                None => Some(HttpExchange {
+                    method: method.into(),
+                    url: String::new(),
+                    status: 0,
+                    timings: Timings::default(),
+                    data_sent: 0,
+                    data_received: 0,
+                }),
+            };
+            if let Some(failed) = &failed {
+                record(failed);
             }
 
-            let error_code = classify_error(&e);
+            let (url, timings) = failed
+                .map(|failed| (failed.url, failed.timings))
+                .unwrap_or_default();
             JsHttpResponse {
                 status: 0,
                 body: String::new(),
                 headers: Vec::new(),
-                timings: Timings::default(),
-                url: String::new(),
+                timings,
+                url,
                 error: e.to_string(),
-                error_code,
+                error_code: classify_error(&e),
             }
         }
     }
@@ -806,7 +827,13 @@ pub(crate) fn register_yielding_http(
                     };
                     // Metrics recorded here, after resume — coroutine-side, no
                     // borrow across the await. Reuses the sync CG-3 mapping.
-                    finish_http_response(result, &method, user_tags, &response_callback, metrics.as_ref())
+                    finish_http_response(
+                        result,
+                        &method,
+                        user_tags,
+                        &response_callback,
+                        metrics.as_ref(),
+                    )
                 },
             )?,
         )?;
@@ -1025,6 +1052,8 @@ mod tests {
                 headers.push(("set-cookie".to_string(), cookie.clone()));
             }
             let resp = HttpResponse {
+                method: "GET".into(),
+                redirects: Vec::new(),
                 status: self.status,
                 headers,
                 body: ResponseBody::Buffered(self.body.clone().into_bytes()),
@@ -1048,6 +1077,8 @@ mod tests {
             _req: HttpRequest,
         ) -> impl std::future::Future<Output = anyhow::Result<HttpResponse>> + Send {
             let resp = HttpResponse {
+                method: "GET".into(),
+                redirects: Vec::new(),
                 status: self.status,
                 headers: vec![("content-type".to_string(), "application/json".to_string())],
                 body: ResponseBody::Buffered(self.body.clone().into_bytes()),
@@ -1100,6 +1131,8 @@ mod tests {
             *self.last_headers.lock().unwrap() = req.headers.clone();
             *self.last_body.lock().unwrap() = req.body.clone();
             let resp = HttpResponse {
+                method: "GET".into(),
+                redirects: Vec::new(),
                 status: 200,
                 headers: vec![],
                 body: ResponseBody::Buffered(b"{}".to_vec()),
@@ -1778,6 +1811,16 @@ mod tests {
         }
     }
 
+    fn metrics_by_expected_response() -> BuiltinMetrics {
+        BuiltinMetrics::with_series(
+            [
+                "http_req_duration{expected_response:true}",
+                "http_req_duration{expected_response:false}",
+            ],
+            0,
+        )
+    }
+
     /// Snapshot-helper: returns the set of stored trend keys that include
     /// `expected_response:<expected>` AND have the metric name prefix.
     fn stored_trend_keys_with_expected(
@@ -1806,7 +1849,7 @@ mod tests {
     #[tokio::test]
     async fn http_attaches_expected_response_true_for_2xx_3xx() {
         let handle = tokio::runtime::Handle::current();
-        let metrics = BuiltinMetrics::new();
+        let metrics = metrics_by_expected_response();
         let mh = metrics.clone();
         tokio::task::spawn_blocking(move || {
             let rt = runtime::create_runtime().unwrap();
@@ -1848,7 +1891,7 @@ mod tests {
     #[tokio::test]
     async fn http_attaches_expected_response_false_for_4xx_5xx() {
         let handle = tokio::runtime::Handle::current();
-        let metrics = BuiltinMetrics::new();
+        let metrics = metrics_by_expected_response();
         let mh = metrics.clone();
         tokio::task::spawn_blocking(move || {
             let rt = runtime::create_runtime().unwrap();
@@ -1898,7 +1941,7 @@ mod tests {
 
         for (status, want_expected, want_failed) in cases {
             let handle = tokio::runtime::Handle::current();
-            let metrics = BuiltinMetrics::new();
+            let metrics = metrics_by_expected_response();
             let mh = metrics.clone();
             let status_v = *status;
             tokio::task::spawn_blocking(move || {
@@ -2005,7 +2048,7 @@ mod tests {
     #[tokio::test]
     async fn http_response_callback_overrides_expected_statuses() {
         let handle = tokio::runtime::Handle::current();
-        let metrics = BuiltinMetrics::new();
+        let metrics = metrics_by_expected_response();
         let mh = metrics.clone();
         tokio::task::spawn_blocking(move || {
             let rt = runtime::create_runtime().unwrap();
@@ -2041,7 +2084,7 @@ mod tests {
     #[tokio::test]
     async fn http_response_callback_null_disables_failed_metric() {
         let handle = tokio::runtime::Handle::current();
-        let metrics = BuiltinMetrics::new();
+        let metrics = metrics_by_expected_response();
         let mh = metrics.clone();
         tokio::task::spawn_blocking(move || {
             let rt = runtime::create_runtime().unwrap();
@@ -2081,7 +2124,7 @@ mod tests {
     #[tokio::test]
     async fn http_attaches_expected_response_false_on_transport_error() {
         let handle = tokio::runtime::Handle::current();
-        let metrics = BuiltinMetrics::new();
+        let metrics = metrics_by_expected_response();
         let mh = metrics.clone();
         tokio::task::spawn_blocking(move || {
             let rt = runtime::create_runtime().unwrap();
@@ -2212,7 +2255,10 @@ mod tests {
                     "#,
                     )
                     .unwrap();
-                assert!(ok, "cached-atom response construction drifted between requests");
+                assert!(
+                    ok,
+                    "cached-atom response construction drifted between requests"
+                );
             });
         })
         .await

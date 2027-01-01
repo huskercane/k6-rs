@@ -599,6 +599,8 @@ mod tests {
             let set_cookie = self.set_cookie.clone();
             async move {
                 Ok(HttpResponse {
+                    method: "GET".into(),
+                    redirects: Vec::new(),
                     status: 200,
                     headers: vec![
                         ("content-type".into(), "application/json".into()),
@@ -632,7 +634,10 @@ mod tests {
                 set_cookie: "sid=abc; Path=/".into(),
                 seen_cookie: seen.clone(),
             });
-            let metrics = BuiltinMetrics::new();
+            let metrics = BuiltinMetrics::with_series(
+                ["http_reqs{expected_response:true,method:GET,status:200}"],
+                0,
+            );
 
             // Iteration 1 gets a Set-Cookie; iteration 2 must send it back (jar).
             let script = r#"
@@ -687,6 +692,8 @@ mod tests {
         ) -> impl std::future::Future<Output = anyhow::Result<HttpResponse>> + Send {
             async {
                 Ok(HttpResponse {
+                    method: "GET".into(),
+                    redirects: Vec::new(),
                     status: 200,
                     headers: vec![],
                     body: ResponseBody::Buffered(vec![]),
@@ -803,6 +810,8 @@ mod tests {
                 async {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     Ok(HttpResponse {
+                        method: "GET".into(),
+                        redirects: Vec::new(),
                         status: 200,
                         headers: vec![("content-type".into(), "application/json".into())],
                         body: ResponseBody::Buffered(br#"{"n":7}"#.to_vec()),
@@ -874,6 +883,8 @@ mod tests {
                 async {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     Ok(HttpResponse {
+                        method: "GET".into(),
+                        redirects: Vec::new(),
                         status: 200,
                         headers: vec![("content-type".into(), "application/json".into())],
                         body: ResponseBody::Buffered(br#"{"n":7}"#.to_vec()),
@@ -1021,6 +1032,8 @@ mod tests {
             ) -> impl std::future::Future<Output = anyhow::Result<HttpResponse>> + Send {
                 async {
                     Ok(HttpResponse {
+                        method: "GET".into(),
+                        redirects: Vec::new(),
                         status: 200,
                         headers: vec![],
                         body: ResponseBody::Buffered(b"{}".to_vec()),
@@ -1155,6 +1168,8 @@ mod tests {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 async {
                     Ok(HttpResponse {
+                        method: "GET".into(),
+                        redirects: Vec::new(),
                         status: 200,
                         headers: vec![],
                         body: ResponseBody::Buffered(b"{}".to_vec()),

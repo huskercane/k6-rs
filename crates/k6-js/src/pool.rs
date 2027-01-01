@@ -1129,6 +1129,9 @@ mod tests {
         ) -> impl Future<Output = anyhow::Result<HttpResponse>> + Send {
             async {
                 Ok(HttpResponse {
+                    method: "GET".into(),
+                    redirects: Vec::new(),
+                    completed_at: std::time::SystemTime::now(),
                     status: 200,
                     headers: vec![("content-type".into(), "application/json".into())],
                     body: ResponseBody::Buffered(br#"{"ok":true}"#.to_vec()),
@@ -1220,7 +1223,10 @@ mod tests {
     /// — the three lanes agree.
     #[test]
     fn constant_vus_spawn_model_runs_on_loop_threads_and_counts_locally() {
-        let metrics = BuiltinMetrics::new();
+        let metrics = BuiltinMetrics::with_series(
+            ["http_reqs{expected_response:true,method:GET,status:200}"],
+            0,
+        );
         let script = r#"
             export default function () {
                 const r = http.get('http://x/');
@@ -1289,7 +1295,10 @@ mod tests {
     /// test that exercises the count-only-Completed branch (pool.rs).
     #[test]
     fn errored_iterations_are_not_counted_but_their_requests_are() {
-        let metrics = BuiltinMetrics::new();
+        let metrics = BuiltinMetrics::with_series(
+            ["http_reqs{expected_response:true,method:GET,status:200}"],
+            0,
+        );
         // Per-VU `globalThis.__n` persists across iterations (long-lived VU).
         let script = r#"
             export default function () {

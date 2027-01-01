@@ -23,7 +23,7 @@ Run `cargo test --release --locked -p k6-rs --test http_pool -- --include-ignore
 | Response lost after the POST body arrived | One failure in four requests | One complete POST, no replay |
 | Shutdown with a pending second GET | One completed request | Two arrivals, then socket closed |
 
-The suite also covers staggered VU completion, overlapping scenarios, idle peer closes and both reuse options. The `profiling/baseline/wire.js` probe used three workload connections with `noVUConnectionReuse` in both Hyper and k6 v2.4.0. The separate [method and redirect differences](https://github.com/huskercane/k6-rs/issues/23) remain.
+The suite also covers staggered VU completion, overlapping scenarios, idle peer closes and both reuse options. The `profiling/baseline/wire.js` probe used three workload connections with `noVUConnectionReuse` in both Hyper and k6 v2.4.0. That comparison predates the [method and redirect fixes](https://github.com/huskercane/k6-rs/issues/23).
 
 ### Redirect cookies
 
@@ -104,7 +104,7 @@ result is silently wrong" outranks module breadth.
 | Executors + scheduling | 74 (`lib/executor` 53, `internal/execution` 21) | 33 executor unit tests + conformance `08`–`13` (all 6 non-external executors); attempted-vs-dropped accounting | Covered (behavioral) | **T1 — in progress** |
 | Metrics, thresholds, tags, summaries | 68 (`metrics` 54, `internal/metrics` 14) | `k6-core/src/metrics.rs`, `thresholds.rs`, `summary.rs`, conformance `02`–`06`; `===` threshold operator, URL-like tag-value selector parsing, `dropped_iterations` emission | Partial (broadening) | **T1** |
 | HTTP JS module | 35 (`js/modules/k6/http`) | `k6-js/src/api/http.rs`, e2e HTTP tests, conformance `01`; response callbacks + `expectedStatuses`, form-urlencoded/multipart bodies, `http.file` | Partial (broadening) | **T1** |
-| Output backends (non-cloud) | ~100 (`internal/output` 96 minus cloud, `output` 48) | `k6-core/src/output/*`, conformance `07`; line-protocol escaping (influx), RFC-4180 quoting (csv/duckdb), remote-write series naming + label filtering (prometheus) | Partial (broadening) | T2 |
+| Output backends (non-cloud) | ~100 (`internal/output` 96 minus cloud, `output` 48) | `k6-core/src/output/*`, `k6-cli/tests/outputs.rs`, conformance `07`; live InfluxDB delivery against a local receiver (retries, rejection, outage, drops, shutdown deadline), RFC-4180 quoting (csv/duckdb). Prometheus remote write is rejected as unsupported | Partial (broadening) | T2 |
 | Networking options + resolvers | 53 (`lib/netext` 34, `lib/types` 19) | `k6-core/src/config.rs`, HTTP client tests; DNS select/policy/ttl validation, extended duration units (`ns/us/µs/ms/s/m/h/d`) | Partial (broadening) | T2 |
 | CLI run + config consolidation | ~141 (`internal/cmd` minus struck) | `k6-cli/src/main.rs`, `env.rs`, analysis tests; file→script→CLI precedence with scenario-metadata preservation, `--dns` flag validation | Partial (broadening) | T2 |
 | WebSocket (`k6/ws`) | 26 | `k6-js/src/api/ws.rs` | Partial | T3 |
@@ -176,11 +176,11 @@ upstream; each was fixed and regression-locked (2026-07-09):
 - **Response callbacks.** `setResponseCallback` / per-request `responseCallback`
   / `expectedStatuses` with argument validation; `responseCallback: null`
   disables `http_req_failed` emission (upstream semantic).
-- **Prometheus remote-write naming.** Counter → `_total` only (rate is derived
-  at query time), Rate → `_rate` suffix, Trend stats → `_<stat>` suffix series;
-  empty-valued labels dropped and labels sorted.
-- **InfluxDB line-protocol escaping** (measurement/tag/field keys and tag
-  values) and **RFC-4180 CSV quoting** (csv + duckdb) for payloads containing
+- **Requests on the wire.** `k6-cli/tests/http_accounting.rs` compares a server's
+  request log with the JSON samples for both clients: methods keep their
+  spelling, and every redirect hop is its own request.
+- **InfluxDB line-protocol escaping** (measurement, tag keys and tag values)
+  and **RFC-4180 CSV quoting** (csv + duckdb) for payloads containing
   commas, spaces, `=`, or quotes.
 - **DNS config validation** (`select`/`policy` enums, `ttl` duration-or-`inf`)
   and an **extended duration parser** (`ns/us/µs/ms/s/m/h/d`, fractional
@@ -210,8 +210,7 @@ Ordered by the priority column above.
    metrics/thresholds and the remaining HTTP module breadth (async request true
    concurrency is gated on the async-runtime epic — see `ASYNC_RUNTIME_PLAN.md`).
 2. **T2 outputs are now unit-locked** (escaping/naming per backend). Next: a
-   live-backend conformance path (or a golden-file diff) for influx/prometheus
-   line output, since the harness only covers the JSON sink (`07`) today.
+   live-backend conformance path (or a golden-file diff) for influx line output, since the harness only covers the JSON sink (`07`) today.
 3. **T2 netext depth.** DNS/duration parsing is covered; still open — resolver
    select/rotate behavior, blocklist/CIDR matching, and dialer parity
    (`lib/netext`), the 8h-soak risk surface.

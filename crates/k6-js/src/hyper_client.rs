@@ -36,7 +36,7 @@ use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
@@ -45,8 +45,8 @@ use anyhow::{Context, Result};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::{http1, http2};
-use hyper::header::{CONNECTION, HOST, HeaderValue, LOCATION, USER_AGENT};
-use hyper::{Method, Request, Response, Uri};
+use hyper::header::{CONNECTION, HOST, HeaderValue, USER_AGENT};
+use hyper::{Request, Response, Uri};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
@@ -56,8 +56,12 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
 use k6_core::config::{TestConfig, TlsVersionConfig};
-use k6_core::traits::{HttpClient, HttpMethod, HttpRequest, HttpResponse, ResponseBody, Timings};
+use k6_core::traits::{HttpClient, HttpRequest, HttpResponse, ResponseBody};
 
+use crate::exchange::{
+    ExchangeTrace, OutgoingRequest, Phase, Redirector, Reply, Trace, WireMetrics, header_value,
+    wire_method,
+};
 use crate::http_client::ReqwestHttpClient;
 
 /// Default User-Agent. Concise, identifies the tool. Override per-request by
@@ -115,24 +119,6 @@ impl ProxyRoute {
 enum ConnectTarget {
     Host(String),
     Ip(SocketAddr),
-}
-
-struct HyperRequest {
-    method: HttpMethod,
-    url: String,
-    headers: Vec<(String, String)>,
-    body: Option<Bytes>,
-}
-
-impl From<HttpRequest> for HyperRequest {
-    fn from(req: HttpRequest) -> Self {
-        Self {
-            method: req.method,
-            url: req.url,
-            headers: req.headers,
-            body: req.body.map(Bytes::from),
-        }
-    }
 }
 
 /// Snapshot of every HTTP-shaping knob the hyper client cares about, captured
@@ -512,14 +498,6 @@ impl HttpClient for AnyHttpClient {
     }
 }
 
-/// Wire-level observations collected by the IO wrapper for one request.
-#[derive(Clone, Default)]
-struct WireMetrics {
-    bytes_written: Arc<AtomicU64>,
-    bytes_read: Arc<AtomicU64>,
-    last_write_at: Arc<Mutex<Option<Instant>>>,
-}
-
 /// An AsyncRead+AsyncWrite wrapper that counts bytes and timestamps the last
 /// successful write. Sits between hyper and the TcpStream so that `sending`
 /// can be measured separately from `waiting` — write completion is observable
@@ -628,22 +606,16 @@ impl HttpClient for HyperHttpClient {
         &self,
         req: HttpRequest,
     ) -> impl std::future::Future<Output = Result<HttpResponse>> + Send {
-        // SAFETY/lifetime: HyperHttpClient is held via Arc by the run loop.
-        // The future captures `&self`-equivalent state by promoting to Arc<Self>
-        // is not strictly needed since each call's future completes before the
-        // client is dropped. We pass the user_agent by clone and acquire the
-        // pool through `&self` reborrow inside an async block scoped to one
-        // request.
-        let ua = self.user_agent.clone();
-        let request_timeout = req.timeout.unwrap_or(self.config.request_timeout);
+        let timeout = req.timeout.unwrap_or(self.config.request_timeout);
         async move {
-            match tokio::time::timeout(request_timeout, send_inner(self, req, ua)).await {
-                Ok(result) => result,
-                Err(_) => Err(anyhow::anyhow!(
-                    "request timed out after {:?}",
-                    request_timeout
-                )),
-            }
+            let mut trace = Trace::default();
+            // One deadline covers all redirect hops.
+            let result =
+                match tokio::time::timeout(timeout, send_inner(self, req, &mut trace)).await {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!("request timed out after {timeout:?}")),
+                };
+            trace.conclude(result)
         }
     }
 }
@@ -651,37 +623,25 @@ impl HttpClient for HyperHttpClient {
 async fn send_inner(
     client: &HyperHttpClient,
     req: HttpRequest,
-    user_agent: HeaderValue,
-) -> Result<HttpResponse> {
-    let mut current = HyperRequest::from(req);
-    let mut redirects_followed = 0;
-    let mut original_host = None;
-
+    trace: &mut Trace,
+) -> Result<Reply> {
+    let mut current = OutgoingRequest::from(req);
+    let mut redirector = Redirector::new(client.config.max_redirects);
     loop {
-        let response = send_once(client, &current, &user_agent).await?;
-        if client.config.max_redirects == 0
-            || !follow_redirect(&response, &mut current, &mut original_host)?
-        {
-            return Ok(response);
+        let reply = send_once(client, &current, trace.begin(&current)).await?;
+        if !redirector.follow(&reply, &mut current)? {
+            return Ok(reply);
         }
-        if redirects_followed >= client.config.max_redirects {
-            anyhow::bail!(
-                "too many redirects: exceeded maxRedirects={}",
-                client.config.max_redirects
-            );
-        }
-
-        redirects_followed += 1;
+        trace.redirected();
     }
 }
 
 async fn send_once(
     client: &HyperHttpClient,
-    req: &HyperRequest,
-    user_agent: &HeaderValue,
-) -> Result<HttpResponse> {
-    let start = Instant::now();
-
+    req: &OutgoingRequest,
+    trace: &mut ExchangeTrace,
+) -> Result<Reply> {
+    let method = wire_method(&req.method)?;
     let uri: Uri = req.url.parse().context("invalid URL")?;
     let scheme = uri.scheme_str().unwrap_or("http");
     let transport = transport_for_scheme(scheme)?;
@@ -715,36 +675,26 @@ async fn send_once(
     } else {
         client.acquire(&route_key)
     };
-    let method = hyper_method(&req.method);
     debug_request(&client.config, method.as_str(), &req.url, &req.headers);
-    let mut prior_sent = 0;
-    let mut prior_received = 0;
     loop {
         let reused = cached.is_some();
-        let (mut pooled, blocked_ms, connecting_ms, tls_handshaking_ms) =
-            if let Some(conn) = cached.take() {
-                (conn, 0.0, 0.0, 0.0)
-            } else {
-                open_connection(
-                    &connect_target,
-                    source_ip,
-                    transport,
-                    &host,
-                    proxy
-                        .as_ref()
-                        .filter(|_| transport == Transport::Https)
-                        .map(|_| origin_authority.as_str()),
-                    &client.config,
-                )
-                .await?
-            };
-
-        // Snapshot wire counters before this request so the byte counts come out
-        // per-request, not cumulative across all requests that used this pooled
-        // connection. Reset last_write_at for the sending-boundary measurement.
-        let bytes_sent_before = pooled.wire.bytes_written.load(Ordering::Relaxed);
-        let bytes_recv_before = pooled.wire.bytes_read.load(Ordering::Relaxed);
-        *pooled.wire.last_write_at.lock().unwrap() = None;
+        let mut pooled = if let Some(conn) = cached.take() {
+            conn
+        } else {
+            open_connection(
+                &connect_target,
+                source_ip,
+                transport,
+                &host,
+                proxy
+                    .as_ref()
+                    .filter(|_| transport == Transport::Https)
+                    .map(|_| origin_authority.as_str()),
+                &client.config,
+                trace,
+            )
+            .await?
+        };
 
         // Rebuild for each attempt because a fresh TLS handshake can change ALPN.
         let request_uri =
@@ -764,7 +714,7 @@ async fn send_once(
             .uri(request_uri)
             .header(HOST, origin_authority.as_str());
         if !has_user_agent {
-            builder = builder.header(USER_AGENT, user_agent);
+            builder = builder.header(USER_AGENT, &client.user_agent);
         }
         for (k, v) in &req.headers {
             builder = builder.header(k.as_str(), v.as_str());
@@ -774,19 +724,18 @@ async fn send_once(
             .body(Full::new(body_bytes))
             .context("constructing hyper Request")?;
 
-        // ── sending → waiting → receiving ──────────────────────────────────────
-        let send_start = Instant::now();
+        trace.attach(&pooled.wire);
+        trace.enter(Phase::AwaitingResponse);
         let response = match pooled.sender.try_send_request(request).await {
             Ok(response) => response,
             // cached.take() guarantees at most one retry, always on a fresh socket.
             Err(err) if reused && err.retryable => {
-                prior_sent = pooled.wire.bytes_written.load(Ordering::Relaxed) - bytes_sent_before;
-                prior_received = pooled.wire.bytes_read.load(Ordering::Relaxed) - bytes_recv_before;
+                trace.retry();
                 continue;
             }
             Err(err) => return Err(err.error).context("send_request failed"),
         };
-        let waiting_done = Instant::now();
+        trace.enter(Phase::Receiving);
 
         let status = response.status().as_u16();
         let headers: Vec<(String, String)> = response
@@ -817,42 +766,7 @@ async fn send_once(
                 return Err(e.context("reading response body"));
             }
         };
-        let receive_done = Instant::now();
-
-        // sending boundary from the IO wrapper. last_write_at marks when the
-        // request finished going out. If somehow not recorded (zero-byte writes
-        // only, which shouldn't happen for HTTP/1.1), fall back to send_start.
-        let last_write = pooled
-            .wire
-            .last_write_at
-            .lock()
-            .unwrap()
-            .unwrap_or(send_start);
-        let sending_ms = last_write
-            .saturating_duration_since(send_start)
-            .as_secs_f64()
-            * 1000.0;
-        let waiting_ms = waiting_done
-            .saturating_duration_since(last_write)
-            .as_secs_f64()
-            * 1000.0;
-        let receiving_ms = receive_done
-            .saturating_duration_since(waiting_done)
-            .as_secs_f64()
-            * 1000.0;
-
-        let timings = Timings {
-            blocked: blocked_ms,
-            connecting: connecting_ms,
-            tls_handshaking: tls_handshaking_ms,
-            sending: sending_ms,
-            waiting: waiting_ms,
-            receiving: receiving_ms,
-            duration: start.elapsed().as_secs_f64() * 1000.0,
-        };
-
-        let bytes_sent = pooled.wire.bytes_written.load(Ordering::Relaxed) - bytes_sent_before;
-        let bytes_received = pooled.wire.bytes_read.load(Ordering::Relaxed) - bytes_recv_before;
+        trace.complete(status);
 
         // A response can arrive while an upload is still blocked. Give the
         // driver one turn to finish normal bookkeeping, then discard busy sockets.
@@ -871,79 +785,12 @@ async fn send_once(
             }
         }
 
-        return Ok(HttpResponse {
+        return Ok(Reply {
             status,
             headers,
             body: response_body,
-            timings,
-            url: req.url.clone(),
-            data_sent: prior_sent + bytes_sent,
-            data_received: prior_received + bytes_received,
         });
     }
-}
-
-fn trusted_redirect_host(original: &url::Host<String>, next: url::Host<&str>) -> bool {
-    match (original, next) {
-        (url::Host::Domain(root), url::Host::Domain(host)) => {
-            host == root
-                || host
-                    .strip_suffix(root.as_str())
-                    .is_some_and(|prefix| prefix.ends_with('.'))
-        }
-        (url::Host::Ipv4(a), url::Host::Ipv4(b)) => *a == b,
-        (url::Host::Ipv6(a), url::Host::Ipv6(b)) => *a == b,
-        _ => false,
-    }
-}
-
-fn follow_redirect(
-    response: &HttpResponse,
-    req: &mut HyperRequest,
-    original_host: &mut Option<url::Host<String>>,
-) -> Result<bool> {
-    let status = response.status;
-    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
-        return Ok(false);
-    }
-    let Some(location) = header_value(&response.headers, LOCATION.as_str()) else {
-        return Ok(false);
-    };
-    let base = url::Url::parse(&req.url).context("parsing redirect base URL")?;
-    let next = base.join(location).context("invalid redirect Location")?;
-    // Compare against the initial hostname throughout the chain. Once
-    // removed, credentials cannot reappear on a later hop back to that host.
-    let host = base.host().context("redirect base missing host")?;
-    let original = original_host.get_or_insert_with(|| host.to_owned());
-    let trusted = trusted_redirect_host(original, next.host().context("redirect missing host")?);
-    if base.origin() != next.origin() {
-        req.headers.retain(|(name, _)| {
-            if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("proxy-authorization")
-            {
-                return false;
-            }
-            trusted
-                || !["authorization", "cookie", "cookie2", "www-authenticate"]
-                    .iter()
-                    .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
-        });
-    }
-    if matches!(status, 301..=303) && matches!(req.method, HttpMethod::Post) {
-        req.method = HttpMethod::Get;
-        req.body = None;
-        req.headers.retain(|(k, _)| {
-            !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("content-type")
-        });
-    }
-    req.url = next.to_string();
-    Ok(true)
-}
-
-fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
 }
 
 fn connection_close_requested(headers: &[(String, String)]) -> bool {
@@ -1090,8 +937,9 @@ async fn open_connection(
     tls_server_name: &str,
     proxy_connect_authority: Option<&str>,
     config: &HyperConfig,
-) -> Result<(PooledConn, f64, f64, f64)> {
-    let blocked_start = Instant::now();
+    trace: &mut ExchangeTrace,
+) -> Result<PooledConn> {
+    trace.begin_connection();
     let addr = match target {
         ConnectTarget::Ip(addr) => *addr,
         ConnectTarget::Host(authority) => {
@@ -1104,11 +952,9 @@ async fn open_connection(
             addr
         }
     };
-    let blocked_done = Instant::now();
 
-    let connect_start = Instant::now();
+    trace.enter(Phase::Connecting);
     let tcp = connect_tcp(addr, source_ip).await?;
-    let connect_done = Instant::now();
 
     let wire = WireMetrics::default();
     let mut stream = CountingStream {
@@ -1118,7 +964,7 @@ async fn open_connection(
     if let Some(authority) = proxy_connect_authority {
         establish_connect_tunnel(&mut stream, authority).await?;
     }
-    let (sender, conn_task, tls_handshaking) = match transport {
+    let (sender, conn_task) = match transport {
         Transport::Http => {
             let (sender, connection) = http1::handshake::<_, Full<Bytes>>(TokioIo::new(stream))
                 .await
@@ -1126,17 +972,16 @@ async fn open_connection(
             let conn_task = tokio::spawn(async move {
                 let _ = connection.await;
             });
-            (PooledSender::Http1(sender), conn_task, 0.0)
+            (PooledSender::Http1(sender), conn_task)
         }
         Transport::Https => {
-            let tls_start = Instant::now();
+            trace.enter(Phase::TlsHandshaking);
             let server_name = ServerName::try_from(tls_server_name.to_string())
                 .with_context(|| format!("invalid TLS server name {tls_server_name:?}"))?;
             let tls_stream = TlsConnector::from(config.tls_client_config.clone())
                 .connect(server_name, stream)
                 .await
                 .context("TLS handshake failed")?;
-            let tls_handshaking = tls_start.elapsed().as_secs_f64() * 1000.0;
             let is_h2 = tls_stream
                 .get_ref()
                 .1
@@ -1150,7 +995,7 @@ async fn open_connection(
                 let conn_task = tokio::spawn(async move {
                     let _ = connection.await;
                 });
-                (PooledSender::Http2(sender), conn_task, tls_handshaking)
+                (PooledSender::Http2(sender), conn_task)
             } else {
                 let (sender, connection) =
                     http1::handshake::<_, Full<Bytes>>(TokioIo::new(tls_stream))
@@ -1159,30 +1004,16 @@ async fn open_connection(
                 let conn_task = tokio::spawn(async move {
                     let _ = connection.await;
                 });
-                (PooledSender::Http1(sender), conn_task, tls_handshaking)
+                (PooledSender::Http1(sender), conn_task)
             }
         }
     };
 
-    let blocked = blocked_done
-        .saturating_duration_since(blocked_start)
-        .as_secs_f64()
-        * 1000.0;
-    let connecting = connect_done
-        .saturating_duration_since(connect_start)
-        .as_secs_f64()
-        * 1000.0;
-
-    Ok((
-        PooledConn {
-            sender,
-            wire,
-            conn_task,
-        },
-        blocked,
-        connecting,
-        tls_handshaking,
-    ))
+    Ok(PooledConn {
+        sender,
+        wire,
+        conn_task,
+    })
 }
 
 async fn establish_connect_tunnel<S>(stream: &mut S, authority: &str) -> Result<()>
@@ -1442,18 +1273,6 @@ async fn read_body_with_cap_and_drain(
     Ok(ResponseBody::Buffered(buffer))
 }
 
-fn hyper_method(m: &HttpMethod) -> Method {
-    match m {
-        HttpMethod::Get => Method::GET,
-        HttpMethod::Post => Method::POST,
-        HttpMethod::Put => Method::PUT,
-        HttpMethod::Patch => Method::PATCH,
-        HttpMethod::Delete => Method::DELETE,
-        HttpMethod::Head => Method::HEAD,
-        HttpMethod::Options => Method::OPTIONS,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1464,7 +1283,9 @@ mod tests {
     use axum::routing::{get, post};
     use base64::Engine as _;
     use hyper::Version;
+    use hyper::header::LOCATION;
     use hyper::service::service_fn;
+    use k6_core::traits::{HttpFailure, HttpMethod};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
@@ -1476,6 +1297,163 @@ mod tests {
         match &resp.body {
             ResponseBody::Buffered(bytes) => String::from_utf8(bytes.clone()).unwrap(),
             ResponseBody::Discarded => panic!("buffered response expected"),
+        }
+    }
+
+    fn request(method: &str, url: &str) -> HttpRequest {
+        HttpRequest {
+            method: method.into(),
+            url: url.to_string(),
+            headers: Vec::new(),
+            body: None,
+            timeout: None,
+        }
+    }
+
+    fn both_clients(config: &TestConfig) -> [AnyHttpClient; 2] {
+        [
+            AnyHttpClient::Hyper(HyperHttpClient::from_config(config).unwrap()),
+            AnyHttpClient::Reqwest(ReqwestHttpClient::from_config(config).unwrap()),
+        ]
+    }
+
+    fn assert_duration_is_the_phase_sum(timings: &k6_core::traits::Timings) {
+        assert_eq!(
+            timings.duration,
+            timings.sending + timings.waiting + timings.receiving,
+            "{timings:?}"
+        );
+    }
+
+    async fn failure(client: &AnyHttpClient, request: HttpRequest) -> HttpFailure {
+        match client.send(request).await {
+            Ok(_) => panic!("request must fail"),
+            Err(error) => error.downcast().unwrap(),
+        }
+    }
+
+    /// Accept one connection and hand it over once the request headers arrived.
+    async fn raw_server<F>(respond: impl FnOnce(TcpStream) -> F + Send + 'static) -> String
+    where
+        F: Future<Output = ()> + Send,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                seen.push(socket.read_u8().await.unwrap());
+            }
+            respond(socket).await;
+        });
+        url
+    }
+
+    /// Delay the headers and the body separately, so that each boundary shows.
+    #[tokio::test]
+    async fn phases_follow_the_server_delays() {
+        for client in both_clients(&TestConfig::default()) {
+            let url = raw_server(|mut socket| async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab")
+                    .await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let _ = socket.write_all(b"cd").await;
+            })
+            .await;
+            let timings = client.send(request("GET", &url)).await.unwrap().timings;
+            assert!(timings.waiting >= 55.0, "{timings:?}");
+            assert!(timings.receiving >= 110.0, "{timings:?}");
+            assert!(timings.waiting < timings.duration - 110.0, "{timings:?}");
+            assert_duration_is_the_phase_sum(&timings);
+        }
+    }
+
+    #[tokio::test]
+    async fn duration_excludes_connection_setup_on_cold_and_reused_connections() {
+        let base_url = start_app(Router::new().route("/", get(|| async { "ok" }))).await;
+        let client = HyperHttpClient::new();
+        for cold in [true, false] {
+            let timings = client
+                .send(request("GET", &base_url))
+                .await
+                .unwrap()
+                .timings;
+            assert_eq!(timings.connecting > 0.0, cold);
+            assert_duration_is_the_phase_sum(&timings);
+        }
+    }
+
+    #[tokio::test]
+    async fn timeouts_report_the_phase_they_interrupted() {
+        for client in both_clients(&TestConfig::default()) {
+            let url = raw_server(|socket| async move {
+                let _open = socket;
+                std::future::pending().await
+            })
+            .await;
+            let mut req = request("PROPFIND", &url);
+            req.timeout = Some(Duration::from_millis(80));
+            let failure = failure(&client, req).await;
+            assert!(failure.to_string().contains("timed out"));
+            let failed = failure.failed.unwrap();
+            assert_eq!(failed.method.as_str(), "PROPFIND");
+            assert_eq!(failed.status, 0);
+            assert!(failed.timings.waiting >= 70.0, "{:?}", failed.timings);
+            assert_duration_is_the_phase_sum(&failed.timings);
+
+            let url = raw_server(|mut socket| async move {
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab")
+                    .await;
+                std::future::pending().await
+            })
+            .await;
+            let mut req = request("GET", &url);
+            req.timeout = Some(Duration::from_millis(80));
+            let failed = self::failure(&client, req).await.failed.unwrap();
+            assert!(failed.timings.receiving >= 50.0, "{:?}", failed.timings);
+            assert!(failed.data_sent > 0 && failed.data_received > 0);
+            assert_duration_is_the_phase_sum(&failed.timings);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_hop_keeps_the_hops_before_it() {
+        for client in both_clients(&TestConfig::default()) {
+            let url = raw_server(|mut socket| async move {
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /next\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await;
+                let _ = socket.shutdown().await;
+            })
+            .await;
+            let failure = failure(&client, request("POST", &url)).await;
+            assert_eq!(failure.redirects.len(), 1);
+            assert_eq!(failure.redirects[0].status, 302);
+            assert_eq!(failure.redirects[0].method, HttpMethod::Post);
+            assert!(failure.redirects[0].data_received > 0);
+            let failed = failure.failed.unwrap();
+            assert_eq!(failed.method, HttpMethod::Get);
+            assert!(failed.url.ends_with("/next"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_location_does_not_count_an_extra_request() {
+        for client in both_clients(&TestConfig::default()) {
+            let base_url = start_app(Router::new().route(
+                "/",
+                get(|| async { (StatusCode::FOUND, [(LOCATION.as_str(), "http://[bad")]) }),
+            ))
+            .await;
+            let failure = failure(&client, request("GET", &base_url)).await;
+            assert_eq!(failure.redirects.len(), 1);
+            assert!(failure.failed.is_none());
         }
     }
 
@@ -1743,20 +1721,7 @@ mod tests {
             resp.timings.duration
         );
 
-        // Phase sum should approximate duration. Allow slack for the small
-        // gap between connect_done and send_start (handshake + request
-        // construction) which isn't attributed to any k6 phase yet.
-        let phase_sum = resp.timings.blocked
-            + resp.timings.connecting
-            + resp.timings.sending
-            + resp.timings.waiting
-            + resp.timings.receiving;
-        assert!(
-            phase_sum <= resp.timings.duration + 0.5,
-            "sum of phases ({}) must not exceed duration ({})",
-            phase_sum,
-            resp.timings.duration
-        );
+        assert_duration_is_the_phase_sum(&resp.timings);
     }
 
     #[tokio::test]
@@ -1955,44 +1920,6 @@ mod tests {
             );
             assert_eq!(resp.timings.tls_handshaking == 0.0, reused);
         }
-    }
-
-    #[test]
-    fn redirect_credentials_follow_the_initial_domain_until_the_first_untrusted_hop() {
-        let mut request = HyperRequest {
-            url: "http://Example.test/start".into(),
-            method: HttpMethod::Get,
-            headers: vec![
-                ("Authorization".into(), "secret".into()),
-                ("Cookie".into(), "key=value".into()),
-            ],
-            body: None,
-        };
-        let mut original = None;
-        for (location, count) in [
-            ("https://example.test/", 2),
-            ("https://a.example.test/", 2),
-            ("https://b.example.test:8080/", 2),
-            ("https://badexample.test/", 0),
-            ("https://example.test/", 0),
-        ] {
-            let response = HttpResponse {
-                status: 302,
-                headers: vec![("location".into(), location.into())],
-                body: ResponseBody::Discarded,
-                timings: Default::default(),
-                url: request.url.clone(),
-                data_sent: 0,
-                data_received: 0,
-            };
-            assert!(follow_redirect(&response, &mut request, &mut original).unwrap());
-            assert_eq!(request.headers.len(), count, "{location}");
-        }
-        let ip = url::Host::parse("127.0.0.1").unwrap();
-        assert!(!trusted_redirect_host(
-            &ip,
-            url::Host::Domain("a.127.0.0.1")
-        ));
     }
 
     #[tokio::test]
@@ -2569,6 +2496,7 @@ mod tests {
         config.blacklist_ips = vec!["127.0.0.0/8".to_string()];
         let client = HyperHttpClient::from_config(&config).unwrap();
 
+        let mut trace = Trace::default();
         let result = open_connection(
             &ConnectTarget::Host("127.0.0.1:9".to_string()),
             None,
@@ -2576,6 +2504,7 @@ mod tests {
             "127.0.0.1",
             None,
             &client.config,
+            trace.begin(&request("GET", "http://127.0.0.1:9").into()),
         )
         .await;
 
@@ -2692,35 +2621,26 @@ mod tests {
         assert_eq!(buffered_string(&resp), "redirecting");
     }
 
+    /// Like upstream, the script gets the redirect it would have to follow next.
     #[tokio::test]
-    async fn too_many_redirects_errors() {
+    async fn redirect_past_the_limit_is_returned_as_the_response() {
         let base_url = start_app(Router::new().route(
             "/loop",
             get(|| async { (StatusCode::FOUND, [(LOCATION.as_str(), "/loop")], "loop") }),
         ))
         .await;
-
         let mut config = TestConfig::default();
-        config.max_redirects = Some(1);
-        let client = HyperHttpClient::from_config(&config).unwrap();
-        let result = client
-            .send(HttpRequest {
-                method: HttpMethod::Get,
-                url: format!("{base_url}/loop"),
-                headers: Vec::new(),
-                body: None,
-                timeout: None,
-            })
-            .await;
-
-        let err = match result {
-            Ok(_) => panic!("redirect loop must fail"),
-            Err(e) => e,
-        };
-        assert!(
-            format!("{err:#}").contains("too many redirects"),
-            "error should mention redirect limit; got: {err:#}"
-        );
+        config.max_redirects = Some(2);
+        for client in both_clients(&config) {
+            let resp = client
+                .send(request("GET", &format!("{base_url}/loop")))
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 302);
+            assert_eq!(buffered_string(&resp), "loop");
+            assert_eq!(resp.redirects.len(), 2);
+            assert!(resp.redirects.iter().all(|hop| hop.status == 302));
+        }
     }
 
     #[tokio::test]

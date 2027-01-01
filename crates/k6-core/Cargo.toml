@@ -19,7 +19,10 @@ serde_json = { workspace = true }
 crossbeam-queue = { workspace = true }
 hdrhistogram = { workspace = true }
 url = { workspace = true }
+percent-encoding = { workspace = true }
 md-5 = { workspace = true }
 time = { workspace = true }
 parking_lot = { workspace = true }
 axum = { workspace = true }
+bytes = { workspace = true }
+reqwest = { workspace = true }

@@ -188,9 +188,7 @@ impl Control {
             return;
         }
         let snapshot = self.registry.snapshot(self.elapsed().as_secs_f64());
-        let observed =
-            crate::summary::build_summary_data(&snapshot, Duration::ZERO, Some(&self.thresholds))
-                .metrics;
+        let observed = crate::summary::build_summary_data(&snapshot, Duration::ZERO).metrics;
         let mut taints = self.taints(&snapshot);
         taints.retain(|name, _| observed.contains_key(name));
         *self.tainted_metrics.lock() = taints;
@@ -605,12 +603,7 @@ async fn dispatch(State(control): State<Arc<Control>>, request: Request<Body>) -
             let snap = control.registry.snapshot(control.elapsed().as_secs_f64());
             let (collection, item, title) = if path.starts_with("/v1/metrics") {
                 (
-                    metric_resources(
-                        &snap,
-                        &control.tainted_metrics.lock(),
-                        &control.thresholds,
-                        &control.registry,
-                    ),
+                    metric_resources(&snap, &control.tainted_metrics.lock(), &control.registry),
                     path.strip_prefix("/v1/metrics/"),
                     "No metric with that ID was found",
                 )
@@ -663,14 +656,9 @@ fn flatten_groups(group: &GroupSnapshot, parent: Option<&str>, out: &mut Vec<Val
 fn metric_resources(
     snap: &crate::metrics::MetricsSnapshot,
     taints: &HashMap<String, bool>,
-    thresholds: &HashMap<String, Vec<Threshold>>,
     registry: &MetricsRegistry,
 ) -> Vec<Value> {
-    let mut selectors = thresholds.clone();
-    selectors
-        .entry("http_req_duration{expected_response:true}".into())
-        .or_default();
-    let summary = crate::summary::build_summary_data(snap, Duration::ZERO, Some(&selectors));
+    let summary = crate::summary::build_summary_data(snap, Duration::ZERO);
     let mut out = Vec::new();
     for (name, m) in summary.metrics {
         let mut sample = serde_json::to_value(&m.values).unwrap();
@@ -803,7 +791,7 @@ mod tests {
         assert_eq!(groups[0]["attributes"]["checks"], Value::Null);
         assert_eq!(groups[1]["relationships"]["parent"]["data"]["id"], md5(""));
         assert_eq!(groups[1]["attributes"]["checks"][0]["id"], md5("::api::ok"));
-        let metrics = metric_resources(&snap, &HashMap::new(), &HashMap::new(), &c.registry);
+        let metrics = metric_resources(&snap, &HashMap::new(), &c.registry);
         let m = metrics.iter().find(|m| m["id"] == "latency").unwrap();
         assert_eq!(m["attributes"]["contains"], "time");
         assert!(m["attributes"]["sample"].get("count").is_none());

@@ -99,7 +99,7 @@ enum Commands {
         stages: Vec<String>,
 
         // --- Output ---
-        /// Output plugin(s): json=file.json, csv=file.csv, influxdb=url, prometheus=url, duckdb=file.duckdb
+        /// Output plugin(s): json=file.json, csv=file.csv, influxdb=http://host:8086/db, duckdb=file.duckdb
         #[arg(long = "out", short = 'o')]
         outputs: Vec<String>,
 
@@ -107,10 +107,10 @@ enum Commands {
         #[arg(long)]
         influxdb: Option<String>,
 
-        /// Bounded channel capacity for the --out json event sink (CG-6).
-        /// Drop-newest policy on overflow; per-metric drop counts are
-        /// emitted to the `<path>.diagnostics.json` sidecar. Default
-        /// 1_048_576 (~256 MB worst case at ~256 B/event).
+        /// How many samples each json or influxdb output may queue before it
+        /// drops new ones. json reports drops in `<path>.diagnostics.json`;
+        /// with influxdb they fail the run. Default 1_048_576 (~256 MB worst
+        /// case at ~256 B/event).
         #[arg(long = "out-buffer-size")]
         out_buffer_size: Option<usize>,
 
@@ -345,6 +345,16 @@ async fn run_test(
     cli: CliOverrides,
     output_specs: &[String],
 ) -> Result<()> {
+    // Reject unusable outputs before running any script code. They start later,
+    // once the options are known to be valid.
+    let mut output_plugins = output_specs
+        .iter()
+        .map(|spec| {
+            let (name, arg) = k6_core::output::parse_out_flag(spec);
+            k6_core::output::create_output_with_buffer_size(name, arg, cli.out_buffer_size)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
     // Read and prepare the script, resolving local imports relative to script directory
     let raw_script =
         std::fs::read_to_string(script_path).with_context(|| format!("reading {script_path}"))?;
@@ -427,14 +437,8 @@ async fn run_test(
         eprint!("{}", analysis::script_lint::format_warnings(&lint_warnings));
     }
 
-    // Initialize output plugins
-    let mut output_plugins: Vec<Box<dyn k6_core::output::Output>> = Vec::new();
-    for spec in output_specs {
-        let (name, arg) = k6_core::output::parse_out_flag(spec);
-        let mut plugin =
-            k6_core::output::create_output_with_buffer_size(name, arg, cli.out_buffer_size)?;
+    for plugin in &mut output_plugins {
         plugin.start()?;
-        output_plugins.push(plugin);
     }
 
     // Print banner
@@ -461,21 +465,26 @@ async fn run_test(
     }
     let handle = tokio::runtime::Handle::current();
     let cancel = CancellationToken::new();
-    let metrics = BuiltinMetrics::new();
+    // Thresholds need the series they select; outputs that write snapshots also
+    // get a bounded number of series by full tag set.
+    let uses_snapshots = output_plugins.iter().any(|p| p.uses_snapshots());
+    let metrics = BuiltinMetrics::with_series(
+        test_config
+            .thresholds
+            .keys()
+            .filter(|_| !cli.no_thresholds)
+            .map(String::as_str),
+        if uses_snapshots {
+            k6_core::output::SNAPSHOT_SERIES_LIMIT
+        } else {
+            0
+        },
+    );
 
-    // CG-6: install any output-provided event sinks on the metrics
-    // registry so per-sample emission flows to the JSON event stream.
-    // Snapshot-only outputs return None and are skipped. The OnceLock
-    // accepts a single install; if multiple sinks ever needed to coexist
-    // we'd build a fan-out wrapper, but today only `--out json` provides
-    // one. Failure to install (already set) surfaces as a wiring bug.
+    // CG-6: feed every sample to the outputs that take them one by one.
     for plugin in &output_plugins {
         if let Some(sink) = plugin.event_sink() {
-            metrics.registry.set_event_sink(sink).map_err(|_| {
-                anyhow::anyhow!(
-                    "multiple --out json sinks attempted to install on a single registry"
-                )
-            })?;
+            metrics.registry.add_event_sink(sink);
         }
     }
 
@@ -596,7 +605,11 @@ async fn run_test(
                 }
                 None
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // Deliver what setup() measured before it failed.
+                stop_outputs(&mut output_plugins, &metrics).await;
+                return Err(error);
+            }
         }
     };
 
@@ -874,6 +887,7 @@ async fn run_test(
     // Drain every executor, including after errors: blocking pool tasks must finish
     // before teardown or output shutdown can observe a complete run.
     let mut scenario_error = None;
+    let mut outputs_complete = true;
     let mut exec_duration = std::time::Duration::ZERO;
     while let Some(result) = scenarios.join_next().await {
         let (name, num_vus, summary, finished_at) = match result {
@@ -934,14 +948,15 @@ async fn run_test(
         // rate denominator uses the shared clock because other scenarios may
         // still be running; final duration uses executor completion timestamps
         // so output plugin latency does not inflate the execution window.
-        if !output_plugins.is_empty() {
+        if uses_snapshots {
             let elapsed = test_start.elapsed().as_secs_f64();
             let snap = metrics
                 .registry
-                .snapshot(execution_start.elapsed().as_secs_f64());
+                .snapshot_with_tagged_series(execution_start.elapsed().as_secs_f64());
             for plugin in &mut output_plugins {
                 if let Err(e) = plugin.add_snapshot(&snap, elapsed) {
-                    eprintln!("  warning: output plugin error: {e}");
+                    outputs_complete = false;
+                    eprintln!("  error: output {}: {e:#}", plugin.description());
                 }
             }
         }
@@ -984,12 +999,15 @@ async fn run_test(
         control.end();
     }
 
+    // Nothing is measured from here on. Deliver the samples before the report,
+    // so that a problem with the report cannot lose them.
+    outputs_complete &= stop_outputs(&mut output_plugins, &metrics).await;
+
     if let Some(error) = run_error {
         let console_stats = console_writer.finish();
         if console_stats.has_loss() {
             eprintln!("  warning: {console_stats}");
         }
-        stop_outputs(&mut output_plugins, &metrics).await;
         if let Some(server) = server {
             server.shutdown().await;
         }
@@ -1011,22 +1029,10 @@ async fn run_test(
         None
     };
 
-    // CG-4 follow-up: `--no-thresholds` means "disable threshold behavior
-    // entirely" — both end-of-run evaluation AND the threshold-driven
-    // summary shaping (filter to threshold-targeted tagged submetrics +
-    // subset-merge synthesis from CG-3). Passing `Some(&thresholds)` to
-    // build_summary_data while skipping the evaluator would leave summary
-    // shape coupled to a config the user asked to ignore.
-    let summary_thresholds = if cli.no_thresholds {
-        None
-    } else {
-        Some(&test_config.thresholds)
-    };
-
     // Export summary as JSON if --summary-export is set
     if let Some(ref path) = cli.summary_export {
         let summary_data =
-            k6_core::summary::build_summary_data(&snapshot, total_duration, summary_thresholds);
+            k6_core::summary::build_summary_data(&snapshot, total_duration);
         let json = serde_json::to_string_pretty(&summary_data)?;
         std::fs::write(path, &json).with_context(|| format!("writing summary export to {path}"))?;
         eprintln!("  summary exported to {path}");
@@ -1039,8 +1045,7 @@ async fn run_test(
         // Its sleep, HTTP, WebSocket and gRPC calls block on the runtime, which
         // panics on a thread that is driving it, as this one is.
         tokio::task::block_in_place(|| {
-            // The run is already measured. Keep what the report itself does out of
-            // the outputs, which still receive samples from the run's registry.
+            // The run is already measured: keep what the report itself does out.
             let mut summary_vu = QuickJsVu::new_full_with_console(
                 0,
                 &script,
@@ -1054,11 +1059,8 @@ async fn run_test(
                 BatchLimits::from(&test_config),
             )?;
             if summary_vu.has_handle_summary() {
-                let summary_data = k6_core::summary::build_summary_data(
-                    &snapshot,
-                    total_duration,
-                    summary_thresholds,
-                );
+                let summary_data =
+                    k6_core::summary::build_summary_data(&snapshot, total_duration);
                 let data_json = serde_json::to_string(&summary_data)?;
                 match summary_vu.run_handle_summary(&data_json) {
                     Ok(outputs) => {
@@ -1101,8 +1103,6 @@ async fn run_test(
         eprintln!("  warning: {console_stats}");
     }
 
-    stop_outputs(&mut output_plugins, &metrics).await;
-
     if let Some(server) = server {
         server.shutdown().await;
     }
@@ -1127,36 +1127,50 @@ async fn run_test(
         }
     }
 
+    // The codes above say more about the test, so they take precedence.
+    anyhow::ensure!(
+        outputs_complete,
+        "the test finished, but not all of its metrics were delivered"
+    );
+
     Ok(())
 }
 
+/// Flush and close all outputs. Returns whether they received everything; if not,
+/// the reasons have been printed.
 async fn stop_outputs(
     plugins: &mut [Box<dyn k6_core::output::Output>],
     metrics: &BuiltinMetrics,
-) {
-    // Stop output plugins. CG-6: also await event-stream writer tasks so
-    // the final NDJSON flush + sidecar emit complete before we exit.
-    // Order matters in three steps:
-    //   1. plugin.stop() — drops the plugin's local EventSink clone.
-    //   2. clear_event_sink() on the registry — drops the REGISTRY's
-    //      EventSink clone. Without this, the bounded channel keeps a
-    //      live sender and the writer's `rx.recv()` blocks forever.
-    //   3. await writer_handle — waits for the drained-and-closed signal.
-    let mut writer_handles = Vec::new();
+) -> bool {
+    let mut complete = true;
+    // CG-6: also await the writer tasks, so that their final flush completes
+    // before we exit. Their queues only close once every sink is gone, so first
+    // drop the plugins' sinks and the registry's.
+    let mut writers = Vec::new();
     for plugin in plugins {
         if let Err(e) = plugin.stop() {
-            eprintln!("  warning: output plugin stop error: {e}");
+            complete = false;
+            eprintln!("  error: output {}: {e:#}", plugin.description());
         }
-        if let Some(h) = plugin.take_writer_handle() {
-            writer_handles.push(h);
+        writers.extend(plugin.take_writer_handle());
+    }
+    metrics.registry.clear_event_sinks();
+    for writer in writers {
+        if let Err(e) = writer.await.map_err(Into::into).flatten() {
+            complete = false;
+            eprintln!("  error: output {e:#}");
         }
     }
-    metrics.registry.clear_event_sink();
-    for h in writer_handles {
-        if let Err(e) = h.await {
-            eprintln!("  warning: output writer task join error: {e}");
-        }
+    let overflowed = metrics.registry.overflowed_samples();
+    if overflowed > 0 {
+        eprintln!(
+            "  warning: the test produced more than {} tagged series. The outputs hold \
+             {overflowed} samples only as totals, tagged k6rs_overflow:true. Thresholds and \
+             the summary are not affected.",
+            k6_core::output::SNAPSHOT_SERIES_LIMIT
+        );
     }
+    complete
 }
 
 fn apply_cli_overrides(

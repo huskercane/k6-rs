@@ -8,6 +8,7 @@ pub mod coroutine_vu;
 /// Pool-of-loops spawn model: coroutine VUs sharded across N loop threads, one
 /// executor per `ExecutorType`.
 pub mod pool;
+pub(crate) mod exchange;
 pub mod host_block;
 pub mod http_client;
 pub mod hyper_client;

@@ -4,7 +4,6 @@
 //! - `--out json=results.json`
 //! - `--out csv=results.csv`
 //! - `--out influxdb=http://localhost:8086/k6`
-//! - `--out prometheus=http://localhost:9090/api/v1/write`
 //! - `--out duckdb=results.duckdb`
 
 pub mod csv;
@@ -12,10 +11,8 @@ pub mod duckdb;
 pub mod event_stream;
 pub mod influxdb;
 pub mod json;
-pub mod prometheus;
 
-use crate::metrics::MetricsSnapshot;
-use crate::selector::MetricSelector;
+use crate::metrics::{MetricsSnapshot, SeriesId};
 
 /// A metric sample emitted during test execution.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -29,7 +26,7 @@ pub struct MetricSample {
     /// The metric value(s)
     pub value: MetricValue,
     /// Tags attached to this sample
-    pub tags: std::collections::HashMap<String, String>,
+    pub tags: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -69,12 +66,22 @@ pub enum MetricValue {
     },
 }
 
-/// Trait for output plugins that receive periodic metric snapshots.
+/// How many series for full tag sets a registry keeps for outputs that write
+/// snapshots. At up to roughly 100 KiB for a trend, this bounds them to
+/// 100 MiB.
+pub const SNAPSHOT_SERIES_LIMIT: usize = 1_000;
+
+/// An output plugin takes either metric snapshots or the stream of samples.
 pub trait Output: Send {
     /// Called once before the test starts. Initialize connections, open files, etc.
     fn start(&mut self) -> anyhow::Result<()>;
 
-    /// Called periodically (every ~1s) with a snapshot of all metrics.
+    /// Whether this output needs `add_snapshot`, including its tagged series.
+    fn uses_snapshots(&self) -> bool {
+        true
+    }
+
+    /// Called after each scenario with a snapshot of all metrics.
     fn add_snapshot(&mut self, snapshot: &MetricsSnapshot, elapsed_secs: f64)
     -> anyhow::Result<()>;
 
@@ -84,19 +91,16 @@ pub trait Output: Send {
     /// Human-readable description for banner output (e.g., "json (results.json)")
     fn description(&self) -> String;
 
-    /// CG-6 — return the per-sample event sink if this output participates
-    /// in upstream-shaped event streaming. Snapshot-only outputs (CSV,
-    /// InfluxDB, Prometheus, DuckDB) return `None`; the caller installs
-    /// any returned sink on the `MetricsRegistry` so every metric write
-    /// fans out to this output's stream.
+    /// CG-6 — the sink for this output's sample stream, if it takes one. The
+    /// caller installs it on the `MetricsRegistry`.
     fn event_sink(&self) -> Option<event_stream::EventSink> {
         None
     }
 
-    /// CG-6 — companion to `event_sink`. Snapshot-only outputs return
-    /// `None`. JsonOutput returns the writer-task handle on first call so
-    /// the runner can await final flush + sidecar emit at process stop.
-    fn take_writer_handle(&mut self) -> Option<tokio::task::JoinHandle<std::io::Result<()>>> {
+    /// CG-6 — companion to `event_sink`: the task that drains the stream, on
+    /// first call. The runner awaits it at stop, after dropping all sinks. An
+    /// error means the output is incomplete, and fails the run.
+    fn take_writer_handle(&mut self) -> Option<tokio::task::JoinHandle<anyhow::Result<()>>> {
         None
     }
 }
@@ -117,17 +121,17 @@ pub fn create_output(name: &str, arg: Option<&str>) -> anyhow::Result<Box<dyn Ou
 }
 
 /// CG-6 variant: like `create_output` but threads `buffer_size` to outputs
-/// that use a bounded event sink (currently just `json`). Snapshot-only
-/// outputs ignore the value.
+/// that use a bounded event sink. Snapshot-only outputs ignore the value.
 pub fn create_output_with_buffer_size(
     name: &str,
     arg: Option<&str>,
     buffer_size: Option<usize>,
 ) -> anyhow::Result<Box<dyn Output>> {
+    let cap = buffer_size.unwrap_or(event_stream::DEFAULT_CHANNEL_CAPACITY);
+    anyhow::ensure!(cap > 0, "--out-buffer-size must be at least 1");
     match name {
         "json" => {
             let path = arg.unwrap_or("results.json");
-            let cap = buffer_size.unwrap_or(event_stream::DEFAULT_CHANNEL_CAPACITY);
             Ok(Box::new(json::JsonOutput::with_capacity(path, cap)))
         }
         "csv" => {
@@ -140,117 +144,103 @@ pub fn create_output_with_buffer_size(
                     "influxdb output requires a URL: --out influxdb=http://host:8086/dbname"
                 )
             })?;
-            Ok(Box::new(influxdb::InfluxDbOutput::new(url)?))
+            Ok(Box::new(influxdb::InfluxDbOutput::new(url, cap)?))
         }
-        "prometheus" => {
-            let url = arg.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "prometheus output requires a URL: --out prometheus=http://host:9090/api/v1/write"
-                )
-            })?;
-            Ok(Box::new(prometheus::PrometheusOutput::new(url)))
-        }
+        "prometheus" | "prometheus-rw" | "experimental-prometheus-rw" => anyhow::bail!(
+            "output {name} is not supported: k6-rs cannot send metrics to Prometheus yet. \
+             Use influxdb=http://host:8086/dbname for live metrics, or json=file.json"
+        ),
         "duckdb" => {
             let path = arg.unwrap_or("results.duckdb");
             Ok(Box::new(duckdb::DuckDbOutput::new(path)))
         }
-        _ => anyhow::bail!(
-            "unknown output plugin: {name}. Available: json, csv, influxdb, prometheus, duckdb"
-        ),
+        _ => anyhow::bail!("unknown output plugin: {name}. Available: json, csv, influxdb, duckdb"),
     }
 }
 
-/// Convert a MetricsSnapshot into a flat list of MetricSamples.
+/// Convert a MetricsSnapshot into a flat list of MetricSamples: the total of each
+/// metric, then its series by full tag set. Submetrics selected by thresholds are
+/// left out, because they overlap with both.
 pub fn snapshot_to_samples(snapshot: &MetricsSnapshot, elapsed_secs: f64) -> Vec<MetricSample> {
-    let mut samples = Vec::new();
     let timestamp = elapsed_secs * 1000.0;
+    let mut samples = Vec::new();
+    let mut push = |id: &SeriesId, metric_type, value| {
+        samples.push(MetricSample {
+            metric: id.name.clone(),
+            metric_type,
+            timestamp,
+            value,
+            tags: id.tags.clone(),
+        });
+    };
+    let total = |name: &String| {
+        (!name.contains('{')).then(|| SeriesId {
+            name: name.clone(),
+            tags: Default::default(),
+        })
+    };
+    let tagged = &snapshot.tagged;
 
+    let counter = |count: &u64, rate: &f64| MetricValue::Counter {
+        count: *count,
+        rate: *rate,
+    };
     for (name, count, rate) in &snapshot.counters {
-        let (metric, tags) = parse_metric_name(name);
-        samples.push(MetricSample {
-            metric,
-            metric_type: MetricType::Counter,
-            timestamp,
-            value: MetricValue::Counter {
-                count: *count,
-                rate: *rate,
-            },
-            tags,
-        });
+        if let Some(id) = total(name) {
+            push(&id, MetricType::Counter, counter(count, rate));
+        }
+    }
+    for (id, count, rate) in &tagged.counters {
+        push(id, MetricType::Counter, counter(count, rate));
     }
 
+    let gauge = |value: &f64, min: &f64, max: &f64| MetricValue::Gauge {
+        value: *value,
+        min: *min,
+        max: *max,
+    };
     for (name, value, min, max) in &snapshot.gauges {
-        let (metric, tags) = parse_metric_name(name);
-        samples.push(MetricSample {
-            metric,
-            metric_type: MetricType::Gauge,
-            timestamp,
-            value: MetricValue::Gauge {
-                value: *value,
-                min: *min,
-                max: *max,
-            },
-            tags,
-        });
+        if let Some(id) = total(name) {
+            push(&id, MetricType::Gauge, gauge(value, min, max));
+        }
+    }
+    for (id, value, min, max) in &tagged.gauges {
+        push(id, MetricType::Gauge, gauge(value, min, max));
     }
 
-    for (name, rate, passes, total) in &snapshot.rates {
-        let (metric, tags) = parse_metric_name(name);
-        samples.push(MetricSample {
-            metric,
-            metric_type: MetricType::Rate,
-            timestamp,
-            value: MetricValue::Rate {
-                rate: *rate,
-                passes: *passes,
-                total: *total,
-            },
-            tags,
-        });
+    let rate_value = |rate: &f64, passes: &u64, total: &u64| MetricValue::Rate {
+        rate: *rate,
+        passes: *passes,
+        total: *total,
+    };
+    for (name, rate, passes, count) in &snapshot.rates {
+        if let Some(id) = total(name) {
+            push(&id, MetricType::Rate, rate_value(rate, passes, count));
+        }
+    }
+    for (id, rate, passes, count) in &tagged.rates {
+        push(id, MetricType::Rate, rate_value(rate, passes, count));
     }
 
+    let trend = |stats: &crate::metrics::TrendStats| MetricValue::Trend {
+        avg: stats.avg,
+        min: stats.min,
+        med: stats.med,
+        max: stats.max,
+        p90: stats.p90,
+        p95: stats.p95,
+        count: stats.count,
+    };
     for (name, stats) in &snapshot.trends {
-        let (metric, tags) = parse_metric_name(name);
-        samples.push(MetricSample {
-            metric,
-            metric_type: MetricType::Trend,
-            timestamp,
-            value: MetricValue::Trend {
-                avg: stats.avg,
-                min: stats.min,
-                med: stats.med,
-                max: stats.max,
-                p90: stats.p90,
-                p95: stats.p95,
-                count: stats.count,
-            },
-            tags,
-        });
+        if let Some(id) = total(name) {
+            push(&id, MetricType::Trend, trend(stats));
+        }
+    }
+    for (id, stats) in &tagged.trends {
+        push(id, MetricType::Trend, trend(stats));
     }
 
     samples
-}
-
-/// Parse tagged metric names like `http_req_duration{scenario:light}` into (name, tags).
-fn parse_metric_name(name: &str) -> (String, std::collections::HashMap<String, String>) {
-    match MetricSelector::parse(name) {
-        Ok(selector) => (selector.name, selector.tags.into_iter().collect()),
-        Err(_) => {
-            let mut tags = std::collections::HashMap::new();
-            if let Some(brace_start) = name.find('{') {
-                let metric = name[..brace_start].to_string();
-                let tag_str = &name[brace_start + 1..name.len().saturating_sub(1)];
-                for pair in tag_str.split(',') {
-                    if let Some(colon) = pair.find(':') {
-                        tags.insert(pair[..colon].to_string(), pair[colon + 1..].to_string());
-                    }
-                }
-                (metric, tags)
-            } else {
-                (name.to_string(), tags)
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -272,27 +262,26 @@ mod tests {
     }
 
     #[test]
-    fn parse_metric_name_no_tags() {
-        let (name, tags) = parse_metric_name("http_reqs");
-        assert_eq!(name, "http_reqs");
-        assert!(tags.is_empty());
+    fn unsupported_outputs_are_rejected_with_an_alternative() {
+        for name in ["prometheus", "experimental-prometheus-rw"] {
+            let error = create_output(name, Some("http://localhost:9090/api/v1/write"))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("not supported"), "{error}");
+            assert!(error.contains("influxdb="), "{error}");
+        }
     }
 
     #[test]
-    fn parse_metric_name_with_tags() {
-        let (name, tags) = parse_metric_name("http_req_duration{scenario:light}");
-        assert_eq!(name, "http_req_duration");
-        assert_eq!(tags.get("scenario").unwrap(), "light");
-    }
-
-    #[test]
-    fn parse_metric_name_uses_selector_for_url_like_tags() {
-        let (name, tags) = parse_metric_name(
-            "http_req_duration{name:http://${}.com,url:ssh://github.com:grafana/k6}",
-        );
-        assert_eq!(name, "http_req_duration");
-        assert_eq!(tags.get("name").unwrap(), "http://${}.com");
-        assert_eq!(tags.get("url").unwrap(), "ssh://github.com:grafana/k6");
+    fn samples_hold_totals_and_full_tag_sets_but_no_selected_submetrics() {
+        let registry = crate::metrics::MetricsRegistry::with_series(["hits{a:1}"], 10);
+        let tags =
+            [("a", "1"), ("url", "http://x/?q={1,2}")].map(|(k, v)| (k.to_string(), v.to_string()));
+        registry.counter_add_tagged("hits", 3, &tags);
+        let samples = snapshot_to_samples(&registry.snapshot_with_tagged_series(1.0), 1.0);
+        let tag_sets: Vec<_> = samples.iter().map(|s| s.tags.clone()).collect();
+        assert_eq!(tag_sets, [Default::default(), tags.into_iter().collect()]);
     }
 
     #[test]
@@ -321,6 +310,7 @@ mod tests {
         let snapshot = MetricsSnapshot {
             trend_histograms: std::collections::HashMap::new(),
             group_tree: crate::metrics::GroupSnapshot::default(),
+            tagged: Default::default(),
             counters: vec![("http_reqs".to_string(), 100, 10.0)],
             gauges: vec![("vus".to_string(), 5.0, 1.0, 10.0)],
             rates: vec![("checks".to_string(), 0.95, 95, 100)],

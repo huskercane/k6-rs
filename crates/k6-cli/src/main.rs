@@ -12,7 +12,7 @@ use k6_core::config::{self, ExecutorType, TestConfig};
 use k6_core::executor::arrival::ArrivalCurve;
 use k6_core::executor::vu_ramp::VuRampSchedule;
 use k6_core::metrics::BuiltinMetrics;
-use k6_js::coroutine_vu::VuSpec;
+use k6_js::coroutine_vu::{BatchLimits, VuSpec};
 use k6_js::http_client::ReqwestHttpClient;
 use k6_js::hyper_client::{AnyHttpClient, HyperHttpClient};
 use k6_js::pool;
@@ -656,6 +656,7 @@ async fn run_test(
             setup_data: setup_data.clone(),
             exec_fn: scenario.exec.clone(),
             console: console_output.clone(),
+            batch_limits: BatchLimits::from(&test_config),
         };
         let graceful_stop = scenario.graceful_stop;
         let name = name.clone();

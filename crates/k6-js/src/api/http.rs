@@ -7,7 +7,7 @@ use k6_core::backpressure::Backpressure;
 use k6_core::metrics::BuiltinMetrics;
 use k6_core::traits::{HttpClient, HttpMethod, HttpRequest, HttpResponse, ResponseBody, Timings};
 
-use crate::vu_sched::{AsyncMeta, HostOp, OpDone, Shared, YielderPtr};
+use crate::vu_sched::{AsyncMeta, BatchLimits, HostOp, OpDone, Shared, YielderPtr};
 
 pub(crate) enum ResponseCallback {
     Default,
@@ -707,6 +707,7 @@ pub(crate) fn register_yielding_http(
     yp: YielderPtr,
     shared: Shared,
     metrics: Option<BuiltinMetrics>,
+    batch_limits: BatchLimits,
 ) -> Result<()> {
     // sync http.get/request: YIELD the coroutine, resume with the response.
     {
@@ -768,16 +769,17 @@ pub(crate) fn register_yielding_http(
         )?,
     )?;
 
-    // http.batch: a SYNCHRONOUS host fn that runs N requests CONCURRENTLY. It
-    // takes an array of prepped request tuples and yields AwaitAll — neither
-    // AwaitOne (serializes) nor asyncRequest (returns a promise). Returns the raw
-    // responses in input order (the JS wrapper applies __wrap_response).
+    // http.batch: a SYNCHRONOUS host fn that runs N requests CONCURRENTLY, within
+    // the script's batch/batchPerHost limits. It takes an array of prepped request
+    // tuples and yields AwaitAll — neither AwaitOne (serializes) nor asyncRequest
+    // (returns a promise). Returns the raw responses in input order (the JS wrapper
+    // applies __wrap_response).
     {
         let metrics = metrics.clone();
         ctx.globals().set(
             "__http_batch",
             Function::new(ctx.clone(), move |prepped: Array<'_>| -> rquickjs::Result<Vec<JsHttpResponse>> {
-                let mut ops = Vec::with_capacity(prepped.len());
+                let mut requests = Vec::with_capacity(prepped.len());
                 // Per-request finishing meta kept on the coroutine stack across the yield.
                 let mut metas: Vec<(String, Vec<(String, String)>, ResponseCallback)> = Vec::with_capacity(prepped.len());
                 for i in 0..prepped.len() {
@@ -789,19 +791,15 @@ pub(crate) fn register_yielding_http(
                     let timeout_ms: f64 = t.get(4)?;
                     let tags: Value = t.get(5)?;
                     let cb: Value = t.get(6)?;
-                    ops.push(HostOp::Http(build_http_request(&method, url, &body, &headers, timeout_ms)));
+                    requests.push(build_http_request(&method, url, &body, &headers, timeout_ms));
                     metas.push((method, object_entries_to_pairs(&tags), parse_response_callback(&cb)));
                 }
-                let results = yp.await_all(ops);
+                let results = yp.await_all(requests, batch_limits);
                 // Owned Vec<JsHttpResponse> -> JS array via IntoJs (no 'js borrow
                 // across the yield, and no closure-lifetime unification).
                 let mut out = Vec::with_capacity(metas.len());
                 for (result, (method, user_tags, response_callback)) in results.into_iter().zip(metas) {
-                    let r = match result {
-                        OpDone::Http(r) => r,
-                        _ => unreachable!("batch op must resolve as Http"),
-                    };
-                    out.push(finish_http_response(r, &method, user_tags, &response_callback, metrics.as_ref()));
+                    out.push(finish_http_response(result, &method, user_tags, &response_callback, metrics.as_ref()));
                 }
                 Ok(out)
             })?,

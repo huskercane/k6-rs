@@ -265,7 +265,9 @@ Use `--out json=file.json` for a stream of samples. Check the diagnostics sideca
 
 The default Hyper client assigns one source address per VU round-robin from `localIPs` when configured.
 
-Each VU keeps up to `batchPerHost` idle connections per route (default 6) and `batch` total (default 20). A `null` value uses the default. With `batchPerHost: 0`, the pool retains up to two idle connections per route. With `batch: 0`, it keeps a finite limit of 20 per VU. Both preserve keep-alive. These options currently control the pool only. [Batch concurrency is tracked separately](https://github.com/huskercane/k6-rs/issues/28).
+Each VU keeps up to `batchPerHost` idle connections per route (default 6) and `batch` total (default 20). A `null` value uses the default. With `batchPerHost: 0`, the pool retains up to two idle connections per route. With `batch: 0`, it keeps a finite limit of 20 per VU. Both preserve keep-alive.
+
+The same two script options limit each `http.batch()` call, whatever the VU count: at most `batch` requests in flight in total and `batchPerHost` per host. A host is the hostname and port as written in the URL. Requests start in order, and as in k6 a request waiting for its host occupies one of the `batch` slots, so a busy host delays others only once its waiting requests fill `batch`. Waiting counts toward neither the request timeout nor its timings. `batchPerHost: 0` removes the per-host limit. `batch: 0` runs requests one at a time, where k6 v2.4.0 hangs. HTTP requests in `setup()`, `teardown()` and `handleSummary()` [currently fail](https://github.com/huskercane/k6-rs/issues/40).
 
 Idle connections expire after 30 seconds. `noVUConnectionReuse` closes idle connections after each iteration. `noConnectionReuse` disables reuse even within an iteration. The optional reqwest backend still uses a shared pool and does not implement `noVUConnectionReuse`.
 
@@ -534,8 +536,8 @@ These k6 flags are not implemented. If you need any of these, open an issue.
 | `--compatibility-mode` | Not applicable (QuickJS, not goja) |
 | `--type` / `-t` | Archive format not supported |
 | `--include-system-env-vars` | Pass values explicitly with `-e` or .env |
-| `--batch` | `http.batch()` concurrency limit not enforced |
-| `--batch-per-host` | Per-host batch limit not enforced |
+| `--batch` | Set `batch` in the script options instead |
+| `--batch-per-host` | Set `batchPerHost` in the script options instead |
 | `--min-iteration-duration` | Minimum iteration pacing not implemented |
 | `--traces-output` | OpenTelemetry tracing not supported |
 | `--no-usage-report` | No telemetry to disable |

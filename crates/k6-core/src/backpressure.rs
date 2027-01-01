@@ -11,6 +11,11 @@ use tokio_util::sync::CancellationToken;
 /// and their associated buffers (socket buffers, TLS state, response body).
 ///
 /// Default: `max_vus * 2` — allows slight pipelining while bounding memory.
+///
+/// `http.batch` does not draw on this budget. Each call is bounded by the script's
+/// `batch` and `batchPerHost` options instead, so batches add at most `batch`
+/// requests per VU. What this does bound is `http.asyncRequest`, which a script can
+/// call any number of times without waiting.
 #[derive(Clone)]
 pub struct Backpressure {
     semaphore: Arc<Semaphore>,

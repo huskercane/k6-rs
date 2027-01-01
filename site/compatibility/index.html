@@ -63,7 +63,7 @@
         <p>Check both the executed and dropped iteration counts. If your test assigns a user account based on an execution ID, verify the mapping with dummy accounts first.</p>
         <h2 id="http">HTTP behavior</h2>
         <p>Try GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS. <code>batch()</code> and <code>asyncRequest()</code> are available. Inspect the receiving server’s logs for the actual method and path.</p>
-        <p>Keep batches small. The <code>batch</code> and <code>batchPerHost</code> settings do not yet enforce concurrency limits for <code>http.batch()</code>. Follow <a href="https://github.com/huskercane/k6-rs/issues/28">batch concurrency in issue #28</a>.</p>
+        <p>The <code>batch</code> and <code>batchPerHost</code> script options limit how many <code>http.batch()</code> requests run at once. HTTP requests in <code>setup()</code>, <code>teardown()</code> and <code>handleSummary()</code> currently fail. Follow <a href="https://github.com/huskercane/k6-rs/issues/40">issue #40</a>.</p>
         <p>The <a href="../benchmarks/">baseline probes</a> found that PROPFIND became GET, redirects were undercounted and connection reuse could lead to missing requests. Track <a href="https://github.com/huskercane/k6-rs/issues/23">HTTP semantics</a> and <a href="https://github.com/huskercane/k6-rs/issues/20">connection lifetime</a> separately. The <a href="https://github.com/huskercane/k6-rs/pull/27">pooling changes</a> postdate v0.5.0.</p>
         <aside class="note">Use test data and a server you control. Keep credentials out of scripts and avoid authenticated requests that redirect to another host.</aside>
         <h2 id="metrics">Metrics and thresholds</h2>

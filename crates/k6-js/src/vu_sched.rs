@@ -25,15 +25,42 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use corosensei::{Coroutine, CoroutineResult, Yielder};
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use futures_util::stream::{self, FuturesUnordered, Stream, StreamExt};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use k6_core::backpressure::Backpressure;
+use k6_core::config::TestConfig;
 use k6_core::traits::{HttpClient, HttpRequest, HttpResponse};
 
 use crate::api::http::ResponseCallback;
 
 pub(crate) type OpId = u64;
+
+/// How many requests one `http.batch` call may have in flight: the script's
+/// `batch` (total) and `batchPerHost` options.
+#[derive(Debug, Clone, Copy)]
+pub struct BatchLimits {
+    /// Zero runs the batch serially. Upstream k6 hangs in that case.
+    pub total: usize,
+    /// Zero means no per-host limit, as in upstream k6.
+    pub per_host: usize,
+}
+
+impl From<&TestConfig> for BatchLimits {
+    fn from(config: &TestConfig) -> Self {
+        Self {
+            total: config.batch,
+            per_host: config.batch_per_host,
+        }
+    }
+}
+
+impl Default for BatchLimits {
+    fn default() -> Self {
+        Self::from(&TestConfig::default())
+    }
+}
 
 /// Per-request info an async http op needs at *resolution* time (driver-loop
 /// side), carried in a side-map keyed by op id so the scheduler stays ignorant of
@@ -114,10 +141,10 @@ impl Shared {
 pub(crate) enum Yield {
     /// Sync `http.get`/`sleep`: park (borrow held), run this op, resume directly.
     AwaitOne(HostOp),
-    /// Sync `http.batch`: park, run ALL these ops CONCURRENTLY, resume with all
-    /// results in input order. Neither AwaitOne (serializes) nor asyncRequest
-    /// (returns a promise) — a synchronous wait-for-all.
-    AwaitAll(Vec<HostOp>),
+    /// Sync `http.batch`: park, run these requests concurrently within `limits`,
+    /// resume with all results in input order. Neither AwaitOne (serializes) nor
+    /// asyncRequest (returns a promise) — a synchronous wait-for-all.
+    AwaitAll(Vec<HttpRequest>, BatchLimits),
     /// Driver loop: wait for a registered async op to complete.
     AwaitPending,
     /// One iteration finished + event loop drained. The long-lived coroutine
@@ -129,7 +156,7 @@ pub(crate) enum Yield {
 pub(crate) enum Resume {
     One(OpDone),
     /// Results of an `AwaitAll`, in input order.
-    All(Vec<OpDone>),
+    All(Vec<anyhow::Result<HttpResponse>>),
     Progressed,
     /// Run the next iteration (from the `IterationBoundary` park).
     RunNext,
@@ -162,10 +189,14 @@ impl YielderPtr {
         }
     }
 
-    /// `http.batch` consumer side: yield the coroutine to run all `ops`
-    /// concurrently, resume with all results in input order.
-    pub(crate) fn await_all(self, ops: Vec<HostOp>) -> Vec<OpDone> {
-        match self.suspend(Yield::AwaitAll(ops)) {
+    /// `http.batch` consumer side: yield the coroutine to run all `requests`
+    /// within `limits`, resume with all results in input order.
+    pub(crate) fn await_all(
+        self,
+        requests: Vec<HttpRequest>,
+        limits: BatchLimits,
+    ) -> Vec<anyhow::Result<HttpResponse>> {
+        match self.suspend(Yield::AwaitAll(requests, limits)) {
             Resume::All(v) => v,
             _ => panic!("driver returned a non-All resume for AwaitAll"),
         }
@@ -258,6 +289,65 @@ pub(crate) async fn run_op<C: HttpClient + 'static>(
         // No backpressure (only Http gates HTTP concurrency).
         HostOp::Streaming(fut) => OpDone::Stream(fut.await),
     }
+}
+
+/// Key for `batchPerHost`: the URL authority as written, without credentials.
+/// Like upstream, this keeps the port and does not normalize case.
+///
+/// Only the authority is examined. The HTTP clients disagree about which paths
+/// are valid, and a URL that either one accepts must count toward its host. The
+/// lenient handling of whitespace and slashes follows the WHATWG URL parser.
+fn batch_host(url: &str) -> String {
+    let url = url.trim_start_matches(|c: char| c <= ' ');
+    let Some((_scheme, rest)) = url.split_once(':') else {
+        return String::new();
+    };
+    let rest = rest.trim_start_matches(['/', '\\', '\t', '\n', '\r']);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    host.trim_end_matches(|c: char| c <= ' ')
+        .replace(['\t', '\n', '\r'], "")
+}
+
+/// Run one `http.batch` call, yielding `(input index, result)` on completion.
+///
+/// Matches upstream's worker model: requests start in input order, and one that
+/// is waiting for its host already occupies one of the `total` slots. A busy host
+/// therefore delays other hosts only once its waiters fill `total`.
+///
+/// Slots are taken before `client.send`, so waiting for one counts toward neither
+/// the request timeout nor its timings.
+///
+/// Deliberately takes no [`Backpressure`] permit: that budget is shared by all
+/// VUs, so it would throttle a batch below its configured limits. A VU is parked
+/// for the whole call, hence batches add at most `total` requests per VU.
+fn run_batch<C: HttpClient + 'static>(
+    requests: Vec<HttpRequest>,
+    limits: BatchLimits,
+    client: &Arc<C>,
+) -> impl Stream<Item = (usize, anyhow::Result<HttpResponse>)> + use<C> {
+    // A limit that covers the whole batch cannot bind, so skip the bookkeeping.
+    let limit_hosts = (1..requests.len()).contains(&limits.per_host);
+    let mut hosts: HashMap<String, Arc<Semaphore>> = HashMap::new();
+    let client = Arc::clone(client);
+    // Lazy, so only requests holding one of the `total` slots have a future.
+    let sends = requests.into_iter().enumerate().map(move |(i, req)| {
+        let host = limit_hosts.then(|| {
+            hosts
+                .entry(batch_host(&req.url))
+                .or_insert_with(|| Arc::new(Semaphore::new(limits.per_host)))
+                .clone()
+        });
+        let client = Arc::clone(&client);
+        async move {
+            let _slot = match &host {
+                Some(host) => Some(host.acquire().await.expect("semaphore never closes")),
+                None => None,
+            };
+            (i, client.send(req).await)
+        }
+    });
+    stream::iter(sends).buffer_unordered(limits.total.max(1))
 }
 
 /// The hard-cancellation tier (the second of the two-tier stop). When `token`
@@ -480,24 +570,20 @@ async fn drive_vu<C, K>(
                 };
                 resume = Resume::One(done);
             }
-            Yield::AwaitAll(ops) => {
-                // Run all batch ops CONCURRENTLY (indexed to preserve input
-                // order). While parked, keep draining pending async completions
-                // into `completed` (I2) — same as AwaitOne.
-                let n = ops.len();
-                let mut batch: FuturesUnordered<
-                    Pin<Box<dyn std::future::Future<Output = (usize, OpDone)>>>,
-                > = FuturesUnordered::new();
-                for (i, op) in ops.into_iter().enumerate() {
-                    let client = Arc::clone(&client);
-                    let bp = bp.clone();
-                    batch.push(Box::pin(async move { (i, run_op(op, &client, &bp).await) }));
-                }
-                let mut results: Vec<Option<OpDone>> = (0..n).map(|_| None).collect();
+            Yield::AwaitAll(requests, limits) => {
+                // Index results to preserve input order. While parked, keep
+                // draining pending async completions into `completed` (I2) —
+                // same as AwaitOne. Hard cancel drops the batch with its
+                // in-flight and not-yet-started requests.
+                let n = requests.len();
+                let batch = run_batch(requests, limits, &client);
+                tokio::pin!(batch);
+                let mut results: Vec<Option<anyhow::Result<HttpResponse>>> =
+                    (0..n).map(|_| None).collect();
                 let mut remaining = n;
                 while remaining > 0 {
                     tokio::select! {
-                        Some((i, done)) = batch.next(), if remaining > 0 => {
+                        Some((i, done)) = batch.next() => {
                             results[i] = Some(done);
                             remaining -= 1;
                         }
@@ -510,7 +596,7 @@ async fn drive_vu<C, K>(
                 resume = Resume::All(
                     results
                         .into_iter()
-                        .map(|r| r.expect("all batch ops done"))
+                        .map(|r| r.expect("all batch requests done"))
                         .collect(),
                 );
             }
@@ -584,6 +670,162 @@ mod tests {
                 assert_eq!(*b.downcast::<String>().expect("downcast"), "hello")
             }
             _ => panic!("expected Stream"),
+        }
+    }
+
+    /// Records each request when `send` is polled and completes it on demand, so
+    /// the dispatch order can be checked without a clock.
+    #[derive(Default)]
+    struct Manual(std::sync::Mutex<Vec<(String, tokio::sync::oneshot::Sender<()>)>>);
+
+    impl Manual {
+        fn running(&self) -> Vec<String> {
+            let sends = self.0.lock().unwrap();
+            sends.iter().map(|(url, _)| url.clone()).collect()
+        }
+
+        fn finish(&self, url: &str) {
+            let mut sends = self.0.lock().unwrap();
+            let i = sends.iter().position(|(u, _)| u == url).expect(url);
+            sends.remove(i).1.send(()).unwrap();
+        }
+    }
+
+    impl HttpClient for Manual {
+        async fn send(&self, req: HttpRequest) -> anyhow::Result<HttpResponse> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.0.lock().unwrap().push((req.url.clone(), tx));
+            rx.await?;
+            let mut response = Dummy.send(req).await?;
+            response.status = 200;
+            Ok(response)
+        }
+    }
+
+    fn requests(urls: &[&str]) -> Vec<HttpRequest> {
+        let request = |url: &&str| HttpRequest {
+            method: k6_core::traits::HttpMethod::Get,
+            url: url.to_string(),
+            headers: vec![],
+            body: None,
+            timeout: None,
+        };
+        urls.iter().map(request).collect()
+    }
+
+    /// Run a batch by finishing the `finish` URLs in turn. Returns the requests
+    /// running at the start and after each completion, and the yielded indices.
+    async fn schedule(
+        total: usize,
+        per_host: usize,
+        urls: &[&str],
+        finish: &[&str],
+    ) -> (Vec<Vec<String>>, Vec<usize>) {
+        let client = Arc::new(Manual::default());
+        let mut batch = std::pin::pin!(run_batch(
+            requests(urls),
+            BatchLimits { total, per_host },
+            &client
+        ));
+        assert!(futures_util::poll!(batch.next()).is_pending());
+        let mut running = vec![client.running()];
+        let mut order = Vec::new();
+        for url in finish {
+            client.finish(url);
+            order.push(batch.next().await.expect("a result").0);
+            let _ = futures_util::poll!(batch.next());
+            running.push(client.running());
+        }
+        (running, order)
+    }
+
+    #[tokio::test]
+    async fn busy_host_leaves_other_hosts_running_while_batch_has_room() {
+        let (running, order) = schedule(
+            20,
+            1,
+            &["http://a/0", "http://a/1", "http://b/2", "http://a/3"],
+            &["http://b/2", "http://a/0", "http://a/1", "http://a/3"],
+        )
+        .await;
+        assert_eq!(
+            running,
+            [
+                vec!["http://a/0", "http://b/2"],
+                vec!["http://a/0"],
+                vec!["http://a/1"],
+                vec!["http://a/3"],
+                vec![],
+            ]
+        );
+        assert_eq!(order, [2, 0, 1, 3], "results carry their input index");
+    }
+
+    /// Checked against k6 v2.4.0: a request waiting for its host uses a slot.
+    #[tokio::test]
+    async fn requests_waiting_for_a_host_occupy_batch_slots() {
+        let (running, _) = schedule(
+            2,
+            1,
+            &["http://a/0", "http://a/1", "http://a/2", "http://b/3"],
+            &["http://a/0", "http://a/1"],
+        )
+        .await;
+        assert_eq!(
+            running,
+            [
+                vec!["http://a/0"],
+                vec!["http://a/1"],
+                vec!["http://a/2", "http://b/3"],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_batch_limits_never_stall() {
+        let urls = ["http://a/0", "http://a/1", "http://a/2"];
+        let (running, _) = schedule(20, 0, &urls, &[]).await;
+        assert_eq!(running[0], urls, "batchPerHost: 0 means no per-host limit");
+        for per_host in [0, 1, 6] {
+            let (running, order) = schedule(0, per_host, &urls, &urls).await;
+            assert!(running.iter().all(|r| r.len() <= 1), "batch: 0 is serial");
+            assert_eq!(order, [0, 1, 2]);
+        }
+    }
+
+    /// Every request future holds a client handle, so the handle count shows how
+    /// many exist. A large batch must not build them all up front.
+    #[tokio::test]
+    async fn request_futures_are_built_only_when_a_slot_is_free() {
+        let client = Arc::new(Manual::default());
+        let urls = vec!["http://a/"; 1000];
+        let limits = BatchLimits {
+            total: 2,
+            per_host: 1,
+        };
+        let mut batch = std::pin::pin!(run_batch(requests(&urls), limits, &client));
+        assert!(futures_util::poll!(batch.next()).is_pending());
+        // This test, the stream itself and the two occupied slots.
+        assert!(Arc::strong_count(&client) <= 4);
+    }
+
+    #[test]
+    fn batch_hosts_are_authorities_without_credentials() {
+        for (url, host) in [
+            ("http://a.test/x?y=1", "a.test"),
+            ("https://a.test:8443/", "a.test:8443"),
+            ("http://user:pass@a.test:80/", "a.test:80"),
+            ("http://A.test/", "A.test"),
+            ("http://[::1]:80/", "[::1]:80"),
+            ("http://a.test:80/b c", "a.test:80"),
+            ("http://a.test?q=x@b.test", "a.test"),
+            ("http://a.test#x@b.test", "a.test"),
+            // Forms the WHATWG parser behind reqwest also accepts.
+            (" http://a.test\\x", "a.test"),
+            ("http:/a.\ttest/", "a.test"),
+            ("not a url", ""),
+        ] {
+            assert_eq!(batch_host(url), host, "{url}");
         }
     }
 }

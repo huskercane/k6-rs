@@ -21,6 +21,7 @@ use k6_core::metrics::BuiltinMetrics;
 use crate::api::http::register_yielding_http;
 use crate::runtime::{self, VU_MAX_STACK};
 use crate::vu::prepare_script_with_dir;
+pub use crate::vu_sched::BatchLimits;
 use crate::vu_sched::{OpDone, Resume, Shared, VuCoroutine, Yield, YielderPtr};
 
 /// Per-VU coroutine stack size — **the fixed-memory blast radius**: this × maxVUs
@@ -83,6 +84,8 @@ pub struct VuSpec {
     pub exec_fn: Option<String>,
     /// Shared CLI console destination; default uses the library terminal sink.
     pub console: Option<k6_core::console::ConsoleSink>,
+    /// The script's `batch` and `batchPerHost` options.
+    pub batch_limits: BatchLimits,
 }
 
 impl VuSpec {
@@ -160,7 +163,7 @@ fn bootstrap_api(
 
     // Yielding http + sleep + ws (native fns yield instead of block_on). ws gets
     // a fresh per-VU sibling session registry (not on VuShared).
-    register_yielding_http(ctx, yp, shared, metrics.clone())?;
+    register_yielding_http(ctx, yp, shared, metrics.clone(), spec.batch_limits)?;
     crate::api::sleep::register_yielding(ctx, yp)?;
     crate::api::ws::register_yielding_ws(ctx, yp, crate::api::ws::WsRegistry::new(), metrics.clone())?;
     crate::api::grpc::register_yielding_grpc(ctx, yp, metrics.clone())?;
@@ -1062,6 +1065,7 @@ mod tests {
             exec_fn: Some("myScenario".to_string()),
             console: None,
             control: None,
+            ..Default::default()
         };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let out = LocalSet::new().block_on(&rt, async {

@@ -648,7 +648,7 @@ impl QuickJsVu {
 /// so we rewrite the script to assign them to `globalThis`.
 ///
 /// If `script_dir` is provided, local file imports (starting with `./ ` or `../`)
-/// are resolved and inlined. k6 built-in imports (k6/*, k6) are commented out.
+/// are resolved and inlined. k6 built-in imports (k6/*, k6) are removed.
 pub fn prepare_script(source: &str) -> String {
     prepare_script_with_dir(source, None)
 }
@@ -658,90 +658,33 @@ pub fn prepare_script_with_dir(source: &str, script_dir: Option<&Path>) -> Strin
     let mut output = String::new();
     let mut inlined_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
 
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("import ") {
-            if let Some(dir) = script_dir {
-                if let Some(path) = extract_import_path(trimmed) {
-                    if path.starts_with("./") || path.starts_with("../") {
-                        // Local file import — resolve and inline
-                        let resolved = dir.join(path);
-                        if !inlined_files.contains(&resolved) {
-                            inlined_files.insert(resolved.clone());
-                            match std::fs::read_to_string(&resolved) {
-                                Ok(contents) => {
-                                    let parent = resolved.parent().unwrap_or(dir);
-                                    output.push_str(&format!("// inlined: {path}\n"));
-                                    // Recursively prepare the imported file
-                                    let prepared = prepare_script_with_dir(&contents, Some(parent));
-                                    output.push_str(&prepared);
-                                    output.push('\n');
-                                    continue;
-                                }
-                                Err(e) => {
-                                    output.push_str(&format!(
-                                        "// ERROR: could not import {path}: {e}\n"
-                                    ));
-                                    continue;
-                                }
-                            }
-                        } else {
-                            output.push_str(&format!("// already inlined: {path}\n"));
-                            continue;
-                        }
-                    }
-
-                    if path.starts_with("k6/x/") {
-                        let ext_name = &path[5..]; // strip "k6/x/"
-                        let ext_file = dir.join("extensions").join(format!("{ext_name}.js"));
-                        let ext_file_index = dir.join("extensions").join(ext_name).join("index.js");
-                        let resolved = if ext_file.exists() {
-                            ext_file
-                        } else {
-                            ext_file_index
-                        };
-                        if !inlined_files.contains(&resolved) {
-                            inlined_files.insert(resolved.clone());
-                            match std::fs::read_to_string(&resolved) {
-                                Ok(contents) => {
-                                    let parent = resolved.parent().unwrap_or(dir);
-                                    output.push_str(&format!("// extension: {path}\n"));
-                                    let prepared = prepare_script_with_dir(&contents, Some(parent));
-                                    output.push_str(&prepared);
-                                    output.push('\n');
-                                    continue;
-                                }
-                                Err(e) => {
-                                    output.push_str(&format!(
-                                        "// ERROR: extension {path} not found: {e}\n"
-                                    ));
-                                    continue;
-                                }
-                            }
-                        } else {
-                            output.push_str(&format!("// already inlined: {path}\n"));
-                            continue;
-                        }
-                    }
-                }
+    let mut rest = source;
+    while !rest.is_empty() {
+        // Whatever follows an import on its line is handled by the next pass, as if
+        // it started a line of its own.
+        if let Some(import) = parse_import(rest) {
+            let declaration = &rest[..import.len];
+            match script_dir.and_then(|dir| ImportedFile::resolve(import.path, dir)) {
+                Some(file) => file.inline_into(&mut output, &mut inlined_files),
+                // The k6 APIs are globals, so a built-in import is dropped. Its line
+                // breaks stay, to keep line numbers in error messages right.
+                None => output.extend(declaration.chars().filter(|c| *c == '\n')),
             }
-            // k6 built-in import — comment out
-            output.push_str("// ");
-            output.push_str(line);
-            output.push('\n');
-        } else if trimmed.starts_with("export default function")
+            rest = &rest[import.len..];
+            continue;
+        }
+
+        let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        rest = next;
+        let trimmed = line.trim();
+        if trimmed.starts_with("export default function")
             || trimmed.starts_with("export default async function")
         {
             // export default [async] function() {...} → globalThis.__k6_default = [async] function() {...}
             // (async default fns are needed for await http.asyncRequest / Promise.all.)
             let rest = trimmed.strip_prefix("export default ").unwrap();
             output.push_str("globalThis.__k6_default = ");
-            output.push_str(rest);
-            output.push('\n');
-        } else if trimmed.starts_with("export const options") {
-            // export const options = { ... } → globalThis.__k6_options = ...
-            let rest = trimmed.strip_prefix("export const options").unwrap();
-            output.push_str("globalThis.__k6_options");
             output.push_str(rest);
             output.push('\n');
         } else if trimmed.starts_with("export function")
@@ -767,14 +710,16 @@ pub fn prepare_script_with_dir(source: &str, script_dir: Option<&Path>) -> Strin
                 .strip_prefix("export const ")
                 .or_else(|| trimmed.strip_prefix("export let "))
                 .or_else(|| trimmed.strip_prefix("export var "))
-                .unwrap();
+                .unwrap()
+                .trim_start();
             // Extract the variable name
-            if let Some(name) = rest
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .next()
-            {
+            if let Some(name) = rest.split(|c: char| !is_ident_char(c)).next() {
                 let after_name = &rest[name.len()..];
                 output.push_str(&format!("globalThis.{name}"));
+                if name == "options" {
+                    // Read by the CLI to configure the run.
+                    output.push_str(" = globalThis.__k6_options");
+                }
                 output.push_str(after_name);
                 output.push('\n');
             } else {
@@ -790,20 +735,144 @@ pub fn prepare_script_with_dir(source: &str, script_dir: Option<&Path>) -> Strin
     output
 }
 
-/// Extract the module path from an import statement.
-/// e.g. `import { foo } from './utils.js'` → `./utils.js`
-fn extract_import_path(import_line: &str) -> Option<&str> {
-    // Look for 'path' or "path" after "from"
-    let from_idx = import_line.find(" from ")?;
-    let after_from = &import_line[from_idx + 6..];
-    let trimmed = after_from.trim().trim_end_matches(';');
+/// A local file or `k6/x/` extension whose source replaces its import.
+struct ImportedFile<'a> {
+    specifier: &'a str,
+    path: PathBuf,
+    is_extension: bool,
+}
 
-    if (trimmed.starts_with('\'') && trimmed.ends_with('\''))
-        || (trimmed.starts_with('"') && trimmed.ends_with('"'))
-    {
-        Some(&trimmed[1..trimmed.len() - 1])
-    } else {
-        None
+impl<'a> ImportedFile<'a> {
+    /// `None` for modules that are not files, such as `k6/http`.
+    fn resolve(specifier: &'a str, dir: &Path) -> Option<Self> {
+        let (path, is_extension) = if let Some(name) = specifier.strip_prefix("k6/x/") {
+            let extensions = dir.join("extensions");
+            let file = extensions.join(format!("{name}.js"));
+            let path = if file.exists() {
+                file
+            } else {
+                extensions.join(name).join("index.js")
+            };
+            (path, true)
+        } else if specifier.starts_with("./") || specifier.starts_with("../") {
+            (dir.join(specifier), false)
+        } else {
+            return None;
+        };
+        Some(Self {
+            specifier,
+            path,
+            is_extension,
+        })
+    }
+
+    fn inline_into(&self, output: &mut String, inlined: &mut std::collections::HashSet<PathBuf>) {
+        let specifier = self.specifier;
+        if !inlined.insert(self.path.clone()) {
+            output.push_str(&format!("// already inlined: {specifier}\n"));
+            return;
+        }
+        match std::fs::read_to_string(&self.path) {
+            Ok(contents) => {
+                let label = if self.is_extension {
+                    "extension"
+                } else {
+                    "inlined"
+                };
+                output.push_str(&format!("// {label}: {specifier}\n"));
+                output.push_str(&prepare_script_with_dir(&contents, self.path.parent()));
+                output.push('\n');
+            }
+            Err(e) if self.is_extension => {
+                output.push_str(&format!("// ERROR: extension {specifier} not found: {e}\n"))
+            }
+            Err(e) => {
+                output.push_str(&format!("// ERROR: could not import {specifier}: {e}\n"));
+            }
+        }
+    }
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// An import declaration at the start of some source text.
+#[derive(Debug, PartialEq)]
+struct ImportDeclaration<'a> {
+    path: &'a str,
+    /// Bytes up to the end of the declaration, with its semicolon if it has one.
+    len: usize,
+}
+
+/// Parse the import declaration that `source` starts with, which may span lines.
+///
+/// Returns `None` for anything else, including `import()`, `import.meta` and
+/// malformed imports. Those are left in the script for QuickJS to judge.
+fn parse_import(source: &str) -> Option<ImportDeclaration<'_>> {
+    let mut rest = source.trim_start().strip_prefix("import")?;
+    if rest.starts_with(is_ident_char) {
+        return None;
+    }
+    let mut previous = "";
+    let mut in_braces = false;
+    let path = loop {
+        rest = skip_trivia(rest)?;
+        let first = rest.chars().next()?;
+        let token = match first {
+            '\'' | '"' => {
+                let literal = rest[1..].split(['\n', first]).next()?;
+                if !rest[1 + literal.len()..].starts_with(first) {
+                    return None;
+                }
+                &rest[..literal.len() + 2]
+            }
+            '{' | '}' | ',' | '*' => &rest[..1],
+            c if is_ident_char(c) => {
+                &rest[..rest.find(|c| !is_ident_char(c)).unwrap_or(rest.len())]
+            }
+            _ => return None,
+        };
+        rest = &rest[token.len()..];
+        match first {
+            '{' => in_braces = true,
+            '}' => in_braces = false,
+            // Inside braces a string is an export name: `{ 'a-b' as c }`.
+            '\'' | '"' if !in_braces => {
+                if !matches!(previous, "" | "from") {
+                    return None;
+                }
+                break &token[1..token.len() - 1];
+            }
+            _ => {}
+        }
+        previous = token;
+    };
+
+    let after_path = rest.trim_start_matches([' ', '\t', '\r']);
+    if let Some(after) = after_path.strip_prefix(';') {
+        rest = after;
+    } else if !(after_path.is_empty() || after_path.starts_with(['\n', '/'])) {
+        // Without a semicolon, only a line break can end the declaration.
+        return None;
+    }
+    Some(ImportDeclaration {
+        path,
+        len: source.len() - rest.len(),
+    })
+}
+
+/// Skip whitespace and comments. `None` if a block comment is not closed.
+fn skip_trivia(mut source: &str) -> Option<&str> {
+    loop {
+        source = source.trim_start();
+        if let Some(comment) = source.strip_prefix("//") {
+            source = &comment[comment.find('\n')?..];
+        } else if let Some(comment) = source.strip_prefix("/*") {
+            source = comment.split_once("*/")?.1;
+        } else {
+            return Some(source);
+        }
     }
 }
 
@@ -1014,7 +1083,7 @@ export function setup() {
         assert!(output.contains("globalThis.__k6_default = function()"));
         assert!(output.contains("globalThis.__k6_options"));
         assert!(output.contains("globalThis.setup = function setup()"));
-        assert!(output.contains("// import http from 'k6/http';"));
+        assert!(!output.contains("import "), "output: {output}");
     }
 
     #[test]
@@ -1414,8 +1483,8 @@ export default function() {
         );
         assert!(output.contains("globalThis.greet = function greet"));
 
-        // k6 import should be commented out
-        assert!(output.contains("// import http from 'k6/http'"));
+        // k6 import should be removed
+        assert!(!output.contains("import http"), "output: {output}");
 
         // Clean up
         let _ = std::fs::remove_dir_all(&dir);
@@ -1482,19 +1551,55 @@ export default function() {}
     }
 
     #[test]
-    fn extract_import_path_works() {
-        assert_eq!(
-            extract_import_path("import { foo } from './utils.js'"),
-            Some("./utils.js")
-        );
-        assert_eq!(
-            extract_import_path(r#"import http from "k6/http""#),
-            Some("k6/http")
-        );
-        assert_eq!(
-            extract_import_path("import { check } from 'k6';"),
-            Some("k6")
-        );
+    fn parses_import_declarations_and_what_follows_them() {
+        for (source, path, rest) in [
+            ("import { foo } from './utils.js'", "./utils.js", ""),
+            ("import http from \"k6/http\"\nx", "k6/http", "\nx"),
+            ("  import { a } from 'k6'; b();", "k6", " b();"),
+            ("import{a}from\"k6\";b()", "k6", "b()"),
+            ("import './setup.js';", "./setup.js", ""),
+            ("import * as k6 from 'k6'; b()", "k6", " b()"),
+            ("import d, { 'a-b' as c } from 'k6'; b()", "k6", " b()"),
+            (
+                "import {\r\n  a, // it's\r\n  b\r\n} from 'k6';\r\nc",
+                "k6",
+                "\r\nc",
+            ),
+            ("import a /* ' */ from 'k6' // note", "k6", " // note"),
+        ] {
+            let import = parse_import(source).unwrap_or_else(|| panic!("{source}"));
+            assert_eq!((import.path, &source[import.len..]), (path, rest));
+        }
+        for source in [
+            "import('k6')",
+            "import.meta.url",
+            "imports from 'k6';",
+            "import a 'k6';",
+            "import a from 'k6' b()",
+            "import a from 'k6",
+            "important('k6');",
+        ] {
+            assert_eq!(parse_import(source), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn keeps_line_numbers_when_removing_builtin_imports() {
+        let output = prepare_script("import {\n  sleep\n} from 'k6'; a();\nb();\n");
+        assert_eq!(output, "\n\n a();\nb();\n");
+    }
+
+    #[test]
+    fn exported_options_configure_the_run_and_stay_readable() {
+        for declaration in ["const options", "let options", "var  options"] {
+            let output = prepare_script(&format!("export {declaration} = {{ vus: 1 }};"));
+            assert_eq!(
+                output,
+                "globalThis.options = globalThis.__k6_options = { vus: 1 };\n"
+            );
+        }
+        let output = prepare_script("export const optionsFile = 'a';");
+        assert_eq!(output, "globalThis.optionsFile = 'a';\n");
     }
 
     #[test]

@@ -285,6 +285,7 @@ Other settings include `tlsVersion`, `maxRedirects`, `userAgent`, `hosts`, `blac
 - `check()` and `group()`
 - `fail()`, `randomSeed()`
 - Relative imports via source inlining, with limitations on aliases and module scope
+- Exported functions, `const`, `let` and `var`, each starting on its own line (or after an import); other export forms are rejected before the run starts
 - Extension system via `k6/x/` (loads from `extensions/` directory)
 - Ctrl+C graceful shutdown
 

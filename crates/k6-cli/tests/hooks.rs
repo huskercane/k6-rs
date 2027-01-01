@@ -24,8 +24,7 @@ fn silent_server() -> String {
     address
 }
 
-/// Run a script with these hooks. If `interrupt` is set, send SIGINT once the script
-/// prints `READY`. `elapsed` then starts at the signal.
+/// Run a script with these hooks. See [`run_script`].
 fn run(
     options: &str,
     setup: &str,
@@ -34,8 +33,6 @@ fn run(
     rest: bool,
     interrupt: bool,
 ) -> Finished {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("test.js");
     let script = format!(
         "import http from 'k6/http'; import ws from 'k6/ws'; import {{ sleep }} from 'k6';
          import {{ setTimeout }} from 'k6/timers';
@@ -45,6 +42,14 @@ fn run(
          export function teardown() {{ console.log('TEARDOWN_RAN'); {teardown} }}
          export function handleSummary() {{ console.log('SUMMARY_RAN'); return {{}}; }}"
     );
+    run_script(&script, rest, interrupt)
+}
+
+/// If `interrupt` is set, send SIGINT once the script prints `READY`. `elapsed` then
+/// starts at the signal.
+fn run_script(script: &str, rest: bool, interrupt: bool) -> Finished {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.js");
     std::fs::write(&path, script.replace("SILENT", &silent_server())).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_k6-rs"));
     command.arg("run").arg(&path);
@@ -205,5 +210,67 @@ fn hooks_within_their_timeouts_pass() {
             "{}",
             run.log
         );
+    }
+}
+
+/// As in k6, the limit covers init code too, but only for a hook that exists.
+#[test]
+fn timeouts_apply_only_to_hooks_the_script_defines() {
+    let init = "const end = Date.now() + 150; while (Date.now() < end) {}
+                export default function () { console.log('VU_RAN'); }";
+    for rest in [false, true] {
+        for (option, hook, code) in [
+            ("setupTimeout", "", 0),
+            ("teardownTimeout", "", 0),
+            (
+                "setupTimeout",
+                "export function setup() { console.log('HOOK_RAN'); }",
+                100,
+            ),
+            (
+                "teardownTimeout",
+                "export function teardown() { console.log('HOOK_RAN'); }",
+                101,
+            ),
+        ] {
+            let script = format!(
+                "export const options = {{ vus: 1, iterations: 1, {option}: '50ms' }};
+                 {init}
+                 {hook}"
+            );
+            let run = run_script(&script, rest, false);
+            assert_eq!(run.code, Some(code), "{option} {hook}: {}", run.log);
+            assert!(!run.log.contains("HOOK_RAN"), "{}", run.log);
+            assert_eq!(run.log.contains("VU_RAN"), code != 100, "{}", run.log);
+        }
+    }
+}
+
+/// Promise jobs belong to the hook, even if its function has returned or its own
+/// promise has settled.
+#[cfg(unix)]
+#[test]
+fn interrupt_in_a_promise_job_of_setup_skips_teardown() {
+    let block = "console.log('READY'); sleep(30); console.log('CONTINUED');";
+    for rest in [false, true] {
+        for setup in [
+            format!("Promise.resolve().then(() => {{ {block} }});"),
+            format!("Promise.resolve().then(() => {{ {block} }}).catch(() => {{}});"),
+            format!("(async () => {{ await null; {block} }})();"),
+            "Promise.resolve().then(() => { console.log('READY'); while (true) {} });".into(),
+            // The returned promise settles first.
+            format!(
+                "const done = Promise.resolve(1).then(() => 1);
+                 done.then(() => {{ {block} }}); return done;"
+            ),
+        ] {
+            let run = run("", &setup, "", "", rest, true);
+            let log = &run.log;
+            assert_eq!(run.code, Some(105), "{setup}: {log}");
+            assert!(run.elapsed < PROMPT, "{setup}: {:?}", run.elapsed);
+            for unexpected in ["CONTINUED", "VU_RAN", "TEARDOWN_RAN"] {
+                assert!(!log.contains(unexpected), "{setup}: {log}");
+            }
+        }
     }
 }

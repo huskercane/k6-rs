@@ -10,7 +10,7 @@ use k6_core::backpressure::Backpressure;
 use k6_core::metrics::BuiltinMetrics;
 use k6_core::traits::HttpClient;
 
-use crate::host_block::HostBlock;
+use crate::host_block::{HostBlock, Interrupt};
 use crate::init_guard::InitGuard;
 use crate::runtime;
 use crate::vu_sched::BatchLimits;
@@ -22,7 +22,7 @@ use crate::vu_sched::BatchLimits;
 /// repeatedly for each iteration.
 pub struct QuickJsVu {
     /// Stops the script when cancelled.
-    interrupt: CancellationToken,
+    interrupt: Interrupt,
     ctx: JsContext,
     vu_id: u32,
     iteration: u32,
@@ -83,7 +83,7 @@ impl QuickJsVu {
         runtime::drain_pending_jobs(&ctx);
 
         Ok(Self {
-            interrupt: CancellationToken::new(),
+            interrupt: Interrupt::default(),
             ctx,
             vu_id,
             iteration: 0,
@@ -270,9 +270,9 @@ impl QuickJsVu {
         interrupt: Option<CancellationToken>,
     ) -> Result<(Self, InitGuard)> {
         let rt = runtime::create_runtime()?;
-        let interrupt = interrupt.unwrap_or_default();
-        let interrupted = interrupt.clone();
-        rt.set_interrupt_handler(Some(Box::new(move || interrupted.is_cancelled())));
+        let interrupt = Interrupt::new(interrupt.unwrap_or_default());
+        let handler = interrupt.clone();
+        rt.set_interrupt_handler(Some(Box::new(move || handler.stop_script())));
         let block = HostBlock::new(handle.clone(), interrupt.clone());
         let ctx = runtime::create_context(&rt)?;
 
@@ -554,7 +554,7 @@ impl QuickJsVu {
         let ctx = promise.ctx();
         while promise.state() == rquickjs::promise::PromiseState::Pending {
             anyhow::ensure!(
-                !self.interrupt.is_cancelled(),
+                !self.interrupt.is_requested(),
                 "{hook}() execution interrupted"
             );
             // drain_jobs stops at the first throwing microtask. That job may
@@ -571,6 +571,17 @@ impl QuickJsVu {
             .expect("settled hook promise")
             .catch(ctx)
             .map_err(|error| anyhow::anyhow!("{hook}() error: {error}"))
+    }
+
+    /// Run the promise jobs the hook left behind. They are part of it: fails if they,
+    /// or jobs that ran before the hook's own promise settled, were interrupted.
+    fn finish_hook(&self, hook: &str) -> Result<()> {
+        runtime::drain_pending_jobs(&self.ctx);
+        anyhow::ensure!(
+            !self.interrupt.stopped_script(),
+            "{hook}() execution interrupted"
+        );
+        Ok(())
     }
 
     /// Execute setup() and return the JSON-serialized result.
@@ -602,7 +613,7 @@ impl QuickJsVu {
             }
         })?;
 
-        runtime::drain_pending_jobs(&self.ctx);
+        self.finish_hook("setup")?;
 
         // Store setup data as global for this VU
         if let Some(ref json) = result {
@@ -648,8 +659,7 @@ impl QuickJsVu {
             Ok(())
         })?;
 
-        runtime::drain_pending_jobs(&self.ctx);
-        Ok(())
+        self.finish_hook("teardown")
     }
 }
 

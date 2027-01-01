@@ -10,7 +10,10 @@ use k6_core::{
     metrics::BuiltinMetrics,
     traits::HttpClient,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 /// How long an interrupted hook may take to stop. JavaScript and every k6 API stop
@@ -43,7 +46,8 @@ pub struct JsLifecycle<C> {
 }
 impl<C: HttpClient + 'static> Lifecycle for JsLifecycle<C> {
     /// Cancelling `cancel` stops the hook. Fails with [`HookTimeout`] if it takes
-    /// too long.
+    /// too long. As in k6, the limit includes the script's init code, but only
+    /// applies if the script defines the hook.
     fn invoke(&self, setup: bool, data: Option<String>, cancel: CancellationToken) -> HookFuture {
         let spec = self.spec.clone();
         let client = self.client.clone();
@@ -61,6 +65,9 @@ impl<C: HttpClient + 'static> Lifecycle for JsLifecycle<C> {
                 client,
                 cancel: cancel.clone(),
             });
+            let started = Instant::now();
+            let timer = tokio::time::sleep(limit);
+            let (defined, is_defined) = tokio::sync::oneshot::channel();
             let mut task = tokio::task::spawn_blocking(move || {
                 let script = prepare_script_with_dir(&spec.script, spec.script_dir.as_deref());
                 let mut vu = QuickJsVu::new_full_with_interrupt(
@@ -76,15 +83,22 @@ impl<C: HttpClient + 'static> Lifecycle for JsLifecycle<C> {
                     spec.batch_limits,
                     Some(cancel),
                 )?;
+                let has_hook = if setup {
+                    vu.has_setup()
+                } else {
+                    vu.has_teardown()
+                };
+                if !has_hook {
+                    return Ok(None);
+                }
+                if started.elapsed() >= limit {
+                    return Err(HookTimeout { hook, limit }.into());
+                }
+                let _ = defined.send(());
+                eprintln!("  running {hook}()...");
                 if setup {
-                    if vu.has_setup() {
-                        eprintln!("  running setup()...");
-                    }
                     vu.run_setup()
                 } else {
-                    if vu.has_teardown() {
-                        eprintln!("  running teardown()...");
-                    }
                     if let Some(data) = data {
                         vu.set_setup_data(&data)?;
                     }
@@ -92,9 +106,16 @@ impl<C: HttpClient + 'static> Lifecycle for JsLifecycle<C> {
                     Ok(None)
                 }
             });
+            let limit_reached = async {
+                timer.await;
+                if is_defined.await.is_err() {
+                    // No hook to stop. The task ends by itself.
+                    std::future::pending::<()>().await;
+                }
+            };
             let timed_out = tokio::select! {
                 result = &mut task => return result?,
-                _ = tokio::time::sleep(limit) => true,
+                _ = limit_reached => true,
                 _ = interrupt.cancelled() => false,
             };
             interrupt.cancel();

@@ -93,6 +93,17 @@ fn selectors_see_only_the_samples_with_their_tags() {
             "'lat{region:west}': ['max==5'], lat: ['max==9']",
             "t.add(5, { region: 'west' }); t.add(9, { region: 'east' });",
         ),
+        // Spaces inside quotes are part of the value, and make it a different one.
+        (
+            FAIL,
+            "'ok{region:\" west \"}': ['rate>0.5']",
+            "r.add(false, { region: ' west ' });",
+        ),
+        (
+            PASS,
+            "'orders{region:\" west \"}': ['count==1'], 'orders{region: west }': ['count==2']",
+            "c.add(1, { region: ' west ' }); c.add(2, { region: 'west' });",
+        ),
         // A gauge holds the latest value, including across tag sets.
         (
             PASS,
@@ -191,6 +202,11 @@ fn fractional_values_are_kept() {
 fn percentiles_cover_any_range() {
     verify(&[
         (PASS, "lat: ['p(95)>9000000000']", "t.add(1e10);"),
+        (
+            PASS,
+            "lat: ['p(0)==-1.1', 'p(100)==1.1']",
+            "t.add(-1.1); t.add(1.1);",
+        ),
         (
             PASS,
             "lat: ['min==-5', 'p(50)<0']",

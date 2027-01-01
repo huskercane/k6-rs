@@ -105,15 +105,13 @@ impl Histogram {
                 let sample = || self.round(id * CHUNK + offset);
                 let lower = *lower.get_or_insert_with(sample);
                 if seen > second {
-                    // The last sample is the maximum, wherever its bucket starts.
-                    let last = |rank, sample| {
-                        if rank == self.count - 1 {
-                            self.max
-                        } else {
-                            sample
-                        }
+                    // Rounding can move the first and the last sample.
+                    let exact = |rank, sample| match rank {
+                        0 => self.min,
+                        rank if rank == self.count - 1 => self.max,
+                        _ => sample,
                     };
-                    return (last(first, lower), last(second, sample()));
+                    return (exact(first, lower), exact(second, sample()));
                 }
             }
         }
@@ -175,6 +173,15 @@ mod tests {
             for p in PERCENTILES {
                 assert_eq!(histogram(&[value; 3]).percentile(p), value);
             }
+        }
+    }
+
+    #[test]
+    fn extremes_are_exact() {
+        for samples in [[-1.1, 1.1], [-2.3, -1.1], [1.1, 2.3]] {
+            let histogram = histogram(&samples);
+            assert_eq!(histogram.percentile(0.0), samples[0]);
+            assert_eq!(histogram.percentile(100.0), samples[1]);
         }
     }
 

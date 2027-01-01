@@ -218,7 +218,8 @@ impl MetricSelector {
     }
 
     /// Canonical serialization: `name{k1:v1,k2:v2}` with tags alphabetical
-    /// by key, no whitespace. Round-trips through `parse`.
+    /// by key, no whitespace around them. A key for comparison: it has no quotes, so
+    /// `parse` would trim a value that starts or ends with a space or a quote.
     pub fn canonical(&self) -> String {
         if self.tags.is_empty() {
             return self.name.clone();

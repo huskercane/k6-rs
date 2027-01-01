@@ -241,25 +241,6 @@ fn evaluate_one(metric: &str, expr: &str, snapshot: &MetricsSnapshot) -> (Thresh
     (result, observed.is_some())
 }
 
-/// Compare a threshold key against a stored metric name. CG-5: normalizes
-/// both sides through `MetricSelector::canonical` so equivalent selectors
-/// (different tag order, different whitespace) match. If either side fails
-/// to parse — e.g. a CG-3 future encoding the parser doesn't recognize, or
-/// legacy hand-constructed test names — fall back to literal string
-/// equality so callers don't silently miss a stored value.
-fn metric_names_match(threshold_key: &str, stored: &str) -> bool {
-    if threshold_key == stored {
-        return true; // fast path
-    }
-    match (
-        MetricSelector::parse(threshold_key),
-        MetricSelector::parse(stored),
-    ) {
-        (Ok(a), Ok(b)) => a.canonical() == b.canonical(),
-        _ => false,
-    }
-}
-
 fn is_rate(metric: &str, snapshot: &MetricsSnapshot) -> bool {
     let name = metric.split('{').next().unwrap_or(metric).trim();
     snapshot.rate_names.contains(name)
@@ -267,17 +248,16 @@ fn is_rate(metric: &str, snapshot: &MetricsSnapshot) -> bool {
 
 /// `None` if no sample matches.
 fn resolve_stat(metric: &str, stat: &ThresholdStat, snapshot: &MetricsSnapshot) -> Option<f64> {
+    // Snapshots name series canonically. Do not parse those names again, nor compare
+    // `metric` as written: canonical names have no quotes, so `m{a:" b "}` is stored as
+    // `m{a: b }`, which as a threshold key means `m{a:b}`.
+    let metric = &MetricSelector::canonical_name(metric);
+
     // The registry aggregates a series for every threshold key, so exactly one
     // entry answers. Entries overlap (`m` contains `m{a:1}`): never add them up.
 
-    // Check if it's a trend metric. Selector-aware match: tag-order or
-    // whitespace differences between threshold key and storage key no
-    // longer cause silent misses.
-    if let Some((stored_name, stats)) = snapshot
-        .trends
-        .iter()
-        .find(|(n, _)| metric_names_match(metric, n))
-    {
+    // Check if it's a trend metric.
+    if let Some((stored_name, stats)) = snapshot.trends.iter().find(|(n, _)| n == metric) {
         return Some(match stat {
             ThresholdStat::Avg => stats.avg,
             ThresholdStat::Min => stats.min,
@@ -289,9 +269,6 @@ fn resolve_stat(metric: &str, stat: &ThresholdStat, snapshot: &MetricsSnapshot) 
                 // stats only when the histogram is missing (e.g. legacy
                 // tests constructing TrendStats by hand without a backing
                 // registry); in production every trend has a histogram.
-                // CG-5: feed the histogram lookup the snapshot's actual
-                // stored name, not the (possibly differently-canonicalized)
-                // threshold key.
                 if let Some(v) = crate::metrics::snapshot_percentile_ms(snapshot, stored_name, *p) {
                     return Some(v);
                 }
@@ -312,11 +289,7 @@ fn resolve_stat(metric: &str, stat: &ThresholdStat, snapshot: &MetricsSnapshot) 
     }
 
     // Check counter metrics
-    if let Some((_, value, rate)) = snapshot
-        .counters
-        .iter()
-        .find(|(n, _, _)| metric_names_match(metric, n))
-    {
+    if let Some((_, value, rate)) = snapshot.counters.iter().find(|(n, _, _)| n == metric) {
         return Some(match stat {
             ThresholdStat::Count | ThresholdStat::Value => *value,
             ThresholdStat::Rate => *rate,
@@ -325,10 +298,7 @@ fn resolve_stat(metric: &str, stat: &ThresholdStat, snapshot: &MetricsSnapshot) 
     }
 
     // Check rate metrics (like http_req_failed, checks)
-    if let Some((_, rate, _passes, total)) = snapshot
-        .rates
-        .iter()
-        .find(|(n, _, _, _)| metric_names_match(metric, n))
+    if let Some((_, rate, _passes, total)) = snapshot.rates.iter().find(|(n, _, _, _)| n == metric)
     {
         return Some(match stat {
             ThresholdStat::Rate | ThresholdStat::Value => *rate,
@@ -338,11 +308,7 @@ fn resolve_stat(metric: &str, stat: &ThresholdStat, snapshot: &MetricsSnapshot) 
     }
 
     // Check gauge metrics
-    if let Some((_, value, min, max)) = snapshot
-        .gauges
-        .iter()
-        .find(|(n, _, _, _)| metric_names_match(metric, n))
-    {
+    if let Some((_, value, min, max)) = snapshot.gauges.iter().find(|(n, _, _, _)| n == metric) {
         return Some(match stat {
             ThresholdStat::Min => *min,
             ThresholdStat::Max => *max,

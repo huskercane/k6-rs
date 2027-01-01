@@ -1717,6 +1717,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reqwest_requires_explicit_tls_opt_out_with_and_without_local_ips() {
+        let url = start_tls_fixture().await;
+        for local_ips in [vec![], vec!["127.0.0.1".to_string()]] {
+            let mut config = TestConfig {
+                local_ips,
+                ..Default::default()
+            };
+            let request = || HttpRequest {
+                method: HttpMethod::Get,
+                url: url.clone(),
+                headers: vec![],
+                body: None,
+                timeout: None,
+            };
+            let strict = ReqwestHttpClient::from_config(&config).unwrap();
+            assert!(strict.send(request()).await.is_err());
+
+            config.insecure_skip_tls_verify = true;
+            let insecure = ReqwestHttpClient::from_config(&config).unwrap();
+            assert_eq!(insecure.send(request()).await.unwrap().status, 200);
+        }
+    }
+
+    #[tokio::test]
     async fn https_insecure_skip_verify_succeeds_and_records_tls_timing() {
         let base_url = start_tls_fixture().await;
         let mut config = TestConfig::default();

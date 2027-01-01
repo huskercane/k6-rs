@@ -431,6 +431,11 @@ async fn run_test(
     // 2026-07-09). It has full network parity (HTTPS/HTTP2, proxy,
     // redirects, localIPs). Set K6RS_HTTP_CLIENT=reqwest to fall back to
     // the reqwest client.
+    if test_config.insecure_skip_tls_verify {
+        eprintln!(
+            "warning: insecureSkipTLSVerify disables TLS certificate verification for this run"
+        );
+    }
     let use_reqwest_client = std::env::var("K6RS_HTTP_CLIENT").as_deref() == Ok("reqwest");
     let client = Arc::new(if use_reqwest_client {
         AnyHttpClient::Reqwest(ReqwestHttpClient::from_config(&test_config)?)

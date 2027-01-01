@@ -60,8 +60,7 @@ impl ReqwestHttpClient {
         })
     }
 
-    /// Create a client from the full test configuration.
-    pub fn from_config(config: &TestConfig) -> Result<Self> {
+    fn client_builder(config: &TestConfig) -> reqwest::ClientBuilder {
         let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
 
         // Connection reuse
@@ -85,10 +84,9 @@ impl ReqwestHttpClient {
             }
         }
 
-        // TLS verification
-        if config.insecure_skip_tls_verify {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
+        // Verification is on by default. Only the explicit k6 opt-out can
+        // disable it, for both the default client and source-bound clients.
+        builder = builder.danger_accept_invalid_certs(config.insecure_skip_tls_verify);
 
         // TLS version constraints
         if let Some(ref tls) = config.tls_version {
@@ -118,7 +116,12 @@ impl ReqwestHttpClient {
         // Proxy support (from environment by default; reqwest reads HTTP_PROXY/HTTPS_PROXY)
         // We don't override proxy here — reqwest already reads env vars.
 
-        let client = builder.build()?;
+        builder
+    }
+
+    /// Create a client from the full test configuration.
+    pub fn from_config(config: &TestConfig) -> Result<Self> {
+        let client = Self::client_builder(config).build()?;
 
         // Parse blacklist IPs into CIDR ranges
         let blacklist_ips: Vec<ipnet::IpNet> = config
@@ -135,25 +138,7 @@ impl ReqwestHttpClient {
                     .parse()
                     .map_err(|e| anyhow::anyhow!("invalid localIP '{ip_str}': {e}"))?;
 
-                let mut ip_builder = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(30))
-                    .local_address(addr);
-
-                if config.no_connection_reuse {
-                    ip_builder = ip_builder.pool_max_idle_per_host(0);
-                } else {
-                    ip_builder = ip_builder.pool_max_idle_per_host(100);
-                }
-
-                if config.insecure_skip_tls_verify {
-                    ip_builder = ip_builder.danger_accept_invalid_certs(true);
-                }
-
-                if let Some(ref ua) = config.user_agent {
-                    ip_builder = ip_builder.user_agent(ua.as_str());
-                }
-
-                clients.push(ip_builder.build()?);
+                clients.push(Self::client_builder(config).local_address(addr).build()?);
             }
             Some(Arc::new(LocalIpPool {
                 clients,

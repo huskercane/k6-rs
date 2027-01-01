@@ -10,7 +10,7 @@ Historical inventory from July 2026. For the January 2027 comparison with k6 v2.
 
 ## Hyper connection reuse
 
-For [#20](https://github.com/huskercane/k6-rs/issues/20), the second scenario checked out a closed sender after the first scenario's Tokio runtime had stopped its driver. Each coroutine VU now owns its Hyper pool. Checkout waits for readiness and discards dead connections before dispatch. A failure after dispatch is reported without replaying the request.
+For [#20](https://github.com/huskercane/k6-rs/issues/20), the second scenario checked out a closed sender after the first scenario's Tokio runtime had stopped its driver. Each coroutine VU now owns its Hyper pool. A sender still busy after one driver turn is discarded. On a reused connection, a transport failure before response headers can trigger one fresh attempt for an idempotent method or a request known to be unsent. This can produce two server arrivals for one logical GET if the server loses the first response.
 
 Run `cargo test --release --locked -p k6-rs --test http_pool -- --include-ignored` to include the longer acceptance test. The CLI tests compare summary metrics with requests recorded separately by a loopback server. These results are from macOS arm64 after the fix.
 
@@ -18,6 +18,8 @@ Run `cargo test --release --locked -p k6-rs --test http_pool -- --include-ignore
 | --- | --- | --- |
 | Two one-VU scenarios 300 ms apart, 100 runs | 200 requests, zero errors | Two GETs on separate connections in every run |
 | 16 VUs × 6,250 iterations | 100,000 requests, zero errors | 100,000 unique IDs over 16 connections |
+| Early response while the 8 MiB upload is still blocked | Both requests succeeded | Next GET arrived on a fresh connection |
+| Reused GET loses its response | One fresh attempt, then success or a reported failure | At most two arrivals per logical GET |
 | Response lost after the POST body arrived | One failure in four requests | One complete POST, no replay |
 | Shutdown with a pending second GET | One completed request | Two arrivals, then socket closed |
 

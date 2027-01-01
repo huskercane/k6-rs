@@ -18,10 +18,7 @@
 //!
 //! Scope through Phase 4:
 //!   - HTTP/1.1 plus HTTPS HTTP/2 via ALPN.
-//!   - Pooling by [`RouteKey`] — same as the spike's per-authority pool, but
-//!     keyed on a type whose shape is frozen now (transport + origin host +
-//!     port + source-IP bind + proxy route) so HTTPS/local_ips/proxy slices
-//!     don't have to mutate pool identity.
+//!   - Each VU has a bounded idle pool keyed by origin, source IP and proxy.
 //!   - Request timeout, `no_connection_reuse`, user-agent override, and
 //!     `http_debug` are wired.
 //!   - `blockHostnames`, `blacklistIPs`, and static `hosts` mappings are
@@ -35,7 +32,7 @@
 //!     conn is released, so a capped or discarded body never poisons the
 //!     pool. Drain failures evict the conn rather than re-pooling it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -85,26 +82,12 @@ const DEFAULT_MAX_RESPONSE_BODY_SIZE: usize = 10 * 1024 * 1024;
 /// `maxRedirects` option is set.
 const DEFAULT_MAX_REDIRECTS: u32 = 10;
 
-/// Identity of a reusable connection.
-///
-/// Keying the pool on this struct (rather than a raw `"host:port"` string)
-/// means subsequent slices can extend connection identity without overloading
-/// existing fields' semantics:
-///   - S5 will write the **resolved** host into `target_host` after the
-///     static `hosts` override resolves.
-///   - S9 will populate `source_ip` when `localIPs` round-robin binds a
-///     specific outbound IP.
-///   - S10 will populate `proxy` for proxied routes.
-///
-/// `target_host` is the **origin authority** — the URL's host after any
-/// `hosts` static override, but BEFORE any HTTP proxy rewrite. With
-/// `proxy: Some(...)` the socket actually opens against the proxy and the
-/// origin authority still matters for CONNECT and Host/SNI behavior;
-/// [`ProxyRoute`] will carry the proxy's identity separately when S10 lands.
+/// Key by the URL host used for TLS verification and SNI, even when a hosts
+/// mapping sends multiple origins to the same TCP address.
 #[derive(Clone, Hash, PartialEq, Eq, Debug)]
 pub(crate) struct RouteKey {
     pub(crate) transport: Transport,
-    pub(crate) target_host: String,
+    pub(crate) origin_host: String,
     pub(crate) target_port: u16,
     pub(crate) source_ip: Option<IpAddr>,
     pub(crate) proxy: Option<ProxyRoute>,
@@ -134,12 +117,11 @@ enum ConnectTarget {
     Ip(SocketAddr),
 }
 
-#[derive(Clone)]
 struct HyperRequest {
     method: HttpMethod,
     url: String,
     headers: Vec<(String, String)>,
-    body: Option<Vec<u8>>,
+    body: Option<Bytes>,
 }
 
 impl From<HttpRequest> for HyperRequest {
@@ -148,7 +130,7 @@ impl From<HttpRequest> for HyperRequest {
             method: req.method,
             url: req.url,
             headers: req.headers,
-            body: req.body,
+            body: req.body.map(Bytes::from),
         }
     }
 }
@@ -187,7 +169,7 @@ struct HyperConfig {
     // Phase 3 — maximum redirects to follow. `0` disables redirects.
     max_redirects: u32,
 
-    // Phase 4 — source-IP round-robin binding.
+    // Source addresses are assigned round-robin when VUs are created.
     local_ips: Vec<IpAddr>,
 
     // Phase 4 — proxy routing from HTTP_PROXY/http_proxy and
@@ -210,11 +192,94 @@ pub struct HyperHttpClient {
     config: Arc<HyperConfig>,
     user_agent: HeaderValue,
     local_ip_index: Arc<AtomicUsize>,
-    /// Per-[`RouteKey`] pool of idle connections. A connection whose previous
-    /// request **and** subsequent body drain both completed without error is
-    /// returned here and reused by the next caller. Not size-bounded —
-    /// per-authority caps + idle-timeout eviction are S3 follow-up work.
-    pool: Mutex<HashMap<RouteKey, Vec<PooledConn>>>,
+    source_ip: Option<IpAddr>,
+    pool: Arc<Mutex<IdlePool>>,
+}
+
+// Idle limits are independent of the in-flight request budget. A small queue
+// keeps both route and global eviction bounded without retaining empty routes.
+const MAX_IDLE_PER_ROUTE: usize = 2;
+const MAX_IDLE_PER_VU: usize = 4;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct IdleConnection {
+    route: RouteKey,
+    conn: PooledConn,
+    expires: tokio::time::Instant,
+}
+
+#[derive(Default)]
+struct IdlePool {
+    entries: VecDeque<IdleConnection>,
+    timer: Option<JoinHandle<()>>,
+}
+
+impl IdlePool {
+    fn prune(&mut self) {
+        let now = tokio::time::Instant::now();
+        self.entries
+            .retain(|entry| entry.expires > now && !entry.conn.conn_task.is_finished());
+    }
+
+    fn take(&mut self, route: &RouteKey) -> Option<PooledConn> {
+        self.prune();
+        let index = self
+            .entries
+            .iter()
+            .rposition(|entry| &entry.route == route)?;
+        self.entries.remove(index).map(|entry| entry.conn)
+    }
+
+    fn put(pool: &Arc<Mutex<Self>>, route: RouteKey, conn: PooledConn, ttl: Duration) {
+        let mut idle = pool.lock().unwrap();
+        idle.prune();
+        let entries = &mut idle.entries;
+        if let Some((index, _)) = entries
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, entry)| entry.route == route)
+            .nth(MAX_IDLE_PER_ROUTE - 1)
+        {
+            entries.remove(index);
+        } else if entries.len() == MAX_IDLE_PER_VU {
+            entries.pop_front();
+        }
+        let expires = tokio::time::Instant::now() + ttl;
+        entries.push_back(IdleConnection {
+            route,
+            conn,
+            expires,
+        });
+
+        // A sleeping VU must release old sockets too. Arm at most one timer
+        // per pool, with no strong reference to the VU while it sleeps.
+        if idle.timer.is_none() {
+            let weak = Arc::downgrade(pool);
+            idle.timer = Some(tokio::spawn(async move {
+                let mut deadline = expires;
+                loop {
+                    tokio::time::sleep_until(deadline).await;
+                    let Some(pool) = weak.upgrade() else { return };
+                    let mut idle = pool.lock().unwrap();
+                    idle.prune();
+                    let Some(oldest) = idle.entries.front() else {
+                        idle.timer = None;
+                        return;
+                    };
+                    deadline = oldest.expires;
+                }
+            }));
+        }
+    }
+}
+
+impl Drop for IdlePool {
+    fn drop(&mut self) {
+        if let Some(task) = &self.timer {
+            task.abort();
+        }
+    }
 }
 
 impl Default for HyperHttpClient {
@@ -289,10 +354,11 @@ impl HyperHttpClient {
             .unwrap_or_else(|| HeaderValue::from_static(DEFAULT_USER_AGENT));
 
         Ok(Self {
+            source_ip: hcfg.local_ips.first().copied(),
             config: Arc::new(hcfg),
             user_agent,
             local_ip_index: Arc::new(AtomicUsize::new(0)),
-            pool: Mutex::new(HashMap::new()),
+            pool: Arc::default(),
         })
     }
 
@@ -304,24 +370,14 @@ impl HyperHttpClient {
         Some(self.config.local_ips[idx])
     }
 
-    async fn acquire(&self, key: &RouteKey) -> Option<PooledConn> {
-        if self.config.no_connection_reuse {
-            return None;
-        }
-        loop {
-            // Release the lock before waiting for the driver. A drained body
-            // can become visible before Hyper is ready for the next request.
-            let mut conn = self.pool.lock().unwrap().get_mut(key)?.pop()?;
-            if !conn.conn_task.is_finished() && conn.sender.ready().await.is_ok() {
+    fn acquire(&self, key: &RouteKey) -> Option<PooledConn> {
+        let mut idle = self.pool.lock().unwrap();
+        while let Some(conn) = idle.take(key) {
+            if conn.sender.is_ready() {
                 return Some(conn);
             }
-            // An idle peer may have closed. No request has been sent yet.
         }
-    }
-
-    fn release(&self, key: RouteKey, conn: PooledConn) {
-        let mut pool = self.pool.lock().unwrap();
-        pool.entry(key).or_default().push(conn);
+        None
     }
 }
 
@@ -347,6 +403,11 @@ enum PooledSender {
     Http2(http2::SendRequest<Full<Bytes>>),
 }
 
+struct SendFailure {
+    error: hyper::Error,
+    retryable: bool,
+}
+
 impl PooledSender {
     fn protocol(&self) -> ConnectionProtocol {
         match self {
@@ -355,21 +416,30 @@ impl PooledSender {
         }
     }
 
-    async fn ready(&mut self) -> hyper::Result<()> {
+    fn is_ready(&self) -> bool {
         match self {
-            Self::Http1(sender) => sender.ready().await,
-            Self::Http2(sender) => sender.ready().await,
+            Self::Http1(sender) => sender.is_ready(),
+            Self::Http2(sender) => sender.is_ready(),
         }
     }
 
-    async fn send_request(
+    async fn try_send_request(
         &mut self,
         request: Request<Full<Bytes>>,
-    ) -> hyper::Result<Response<Incoming>> {
+    ) -> Result<Response<Incoming>, SendFailure> {
+        let idempotent = request.method().is_idempotent();
         match self {
-            Self::Http1(sender) => sender.send_request(request).await,
-            Self::Http2(sender) => sender.send_request(request).await,
+            Self::Http1(sender) => sender.try_send_request(request).await,
+            Self::Http2(sender) => sender.try_send_request(request).await,
         }
+        .map_err(|err| {
+            // Hyper returns the original request only if serialization never
+            // started. Otherwise a POST or PATCH may already have taken effect.
+            let unsent = err.message().is_some();
+            let error = err.into_error();
+            let retryable = unsent || (idempotent && !error.is_parse() && !error.is_user());
+            SendFailure { error, retryable }
+        })
     }
 }
 
@@ -514,13 +584,14 @@ impl HttpClient for HyperHttpClient {
             config: self.config.clone(),
             user_agent: self.user_agent.clone(),
             local_ip_index: self.local_ip_index.clone(),
-            pool: Mutex::new(HashMap::new()),
+            source_ip: self.next_source_ip(),
+            pool: Arc::default(),
         })
     }
 
     fn on_iteration_end(&self) {
         if self.config.no_vu_connection_reuse {
-            self.pool.lock().unwrap().clear();
+            self.pool.lock().unwrap().entries.clear();
         }
     }
 
@@ -557,12 +628,8 @@ async fn send_inner(
     let mut redirects_followed = 0;
 
     loop {
-        let response = send_once(client, current.clone(), user_agent.clone()).await?;
-        let Some(next_url) = redirect_target(&response, &current.url)? else {
-            return Ok(response);
-        };
-
-        if client.config.max_redirects == 0 {
+        let response = send_once(client, &current, &user_agent).await?;
+        if client.config.max_redirects == 0 || !follow_redirect(&response, &mut current)? {
             return Ok(response);
         }
         if redirects_followed >= client.config.max_redirects {
@@ -573,14 +640,13 @@ async fn send_inner(
         }
 
         redirects_followed += 1;
-        current = redirected_request(current, next_url, response.status);
     }
 }
 
 async fn send_once(
     client: &HyperHttpClient,
-    req: HyperRequest,
-    user_agent: HeaderValue,
+    req: &HyperRequest,
+    user_agent: &HeaderValue,
 ) -> Result<HttpResponse> {
     let start = Instant::now();
 
@@ -598,202 +664,219 @@ async fn send_once(
     check_literal_ip_blacklist(&client.config, &host)?;
 
     let proxy = proxy_for(&client.config, scheme, &host);
-    let (target_host, connect_target) = if let Some(proxy) = &proxy {
-        (host.clone(), ConnectTarget::Host(proxy.authority()))
+    let connect_target = if let Some(proxy) = &proxy {
+        ConnectTarget::Host(proxy.authority())
     } else {
         resolve_connect_target(&client.config, &host, port)?
     };
-    let source_ip = client.next_source_ip();
-
-    // RouteKey identifies the pool slot for this connection. In S0 every axis
-    // except `transport`/`target_host`/`target_port` is fixed (no local-IP
-    // bind, no proxy, plain HTTP). The shape is frozen so S5/S7/S9/S10 each
-    // populate their own axis without overloading existing semantics — see
-    // the type's doc-comment.
+    let source_ip = client.source_ip;
     let route_key = RouteKey {
         transport,
-        target_host: target_host.clone(),
+        origin_host: host.clone(),
         target_port: port,
         source_ip,
         proxy: proxy.clone(),
     };
 
-    // Try the pool first. On a hit, `blocked` and `connecting` are 0 — the
-    // request reuses an existing TCP connection. On a miss, do the DNS+TCP
-    // dance and record real timings for those phases.
-    let (mut pooled, blocked_ms, connecting_ms, tls_handshaking_ms) =
-        if let Some(conn) = client.acquire(&route_key).await {
-            (conn, 0.0, 0.0, 0.0)
-        } else {
-            open_connection(
-                &connect_target,
-                source_ip,
-                transport,
-                &host,
-                proxy
-                    .as_ref()
-                    .filter(|_| transport == Transport::Https)
-                    .map(|_| origin_authority.as_str()),
-                &client.config,
-            )
-            .await?
-        };
-
-    // Snapshot wire counters before this request so the byte counts come out
-    // per-request, not cumulative across all requests that used this pooled
-    // connection. Reset last_write_at for the sending-boundary measurement.
-    let bytes_sent_before = pooled.wire.bytes_written.load(Ordering::Relaxed);
-    let bytes_recv_before = pooled.wire.bytes_read.load(Ordering::Relaxed);
-    *pooled.wire.last_write_at.lock().unwrap() = None;
-
-    // Build the hyper Request. We construct the absolute-form path + query
-    // and set Host explicitly so the request line matches the on-wire form.
+    let mut cached = if client.config.no_connection_reuse {
+        None
+    } else {
+        client.acquire(&route_key)
+    };
     let method = hyper_method(&req.method);
     debug_request(&client.config, method.as_str(), &req.url, &req.headers);
-    let request_uri = if pooled.sender.protocol() == ConnectionProtocol::Http2 || proxy.is_some() {
-        req.url.clone()
-    } else {
-        uri.path_and_query()
-            .map(|p| p.as_str().to_string())
-            .unwrap_or_else(|| "/".to_string())
-    };
-    let has_user_agent = req
-        .headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(request_uri)
-        .header(HOST, origin_authority.as_str());
-    if !has_user_agent {
-        builder = builder.header(USER_AGENT, user_agent);
-    }
-    for (k, v) in &req.headers {
-        builder = builder.header(k.as_str(), v.as_str());
-    }
-    let body_bytes = req.body.map(Bytes::from).unwrap_or_default();
-    let request = builder
-        .body(Full::new(body_bytes))
-        .context("constructing hyper Request")?;
+    let mut prior_sent = 0;
+    let mut prior_received = 0;
+    loop {
+        let reused = cached.is_some();
+        let (mut pooled, blocked_ms, connecting_ms, tls_handshaking_ms) =
+            if let Some(conn) = cached.take() {
+                (conn, 0.0, 0.0, 0.0)
+            } else {
+                open_connection(
+                    &connect_target,
+                    source_ip,
+                    transport,
+                    &host,
+                    proxy
+                        .as_ref()
+                        .filter(|_| transport == Transport::Https)
+                        .map(|_| origin_authority.as_str()),
+                    &client.config,
+                )
+                .await?
+            };
 
-    // ── sending → waiting → receiving ──────────────────────────────────────
-    let send_start = Instant::now();
-    // Once dispatched, even a failed request may have reached the server.
-    // Propagate the error and drop the connection without replaying it.
-    let response = pooled
-        .sender
-        .send_request(request)
-        .await
-        .context("send_request failed")?;
-    let waiting_done = Instant::now();
+        // Snapshot wire counters before this request so the byte counts come out
+        // per-request, not cumulative across all requests that used this pooled
+        // connection. Reset last_write_at for the sending-boundary measurement.
+        let bytes_sent_before = pooled.wire.bytes_written.load(Ordering::Relaxed);
+        let bytes_recv_before = pooled.wire.bytes_read.load(Ordering::Relaxed);
+        *pooled.wire.last_write_at.lock().unwrap() = None;
 
-    let status = response.status().as_u16();
-    let headers: Vec<(String, String)> = response
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect();
-    let should_close =
-        connection_close_requested(&headers) || connection_close_requested(&req.headers);
-    debug_response(&client.config, status, &req.url, &headers);
-
-    // Read the response body with the cap + drain rule. CRUCIAL: even when
-    // we are not buffering bytes (discard mode, or post-cap in buffered mode)
-    // the body is iterated to end-of-stream. Stopping early would leave
-    // pending bytes in hyper's internal buffer; the next request reusing
-    // this pooled connection would either see them as part of its response
-    // or hit a protocol error. Drain failures evict the conn.
-    let response_body = match read_body_with_cap_and_drain(
-        response.into_body(),
-        client.config.discard_response_bodies,
-        client.config.max_response_body_size,
-    )
-    .await
-    {
-        Ok(rb) => rb,
-        Err(e) => {
-            drop(pooled);
-            return Err(e.context("reading response body"));
+        // Rebuild for each attempt because a fresh TLS handshake can change ALPN.
+        let request_uri =
+            if pooled.sender.protocol() == ConnectionProtocol::Http2 || proxy.is_some() {
+                req.url.clone()
+            } else {
+                uri.path_and_query()
+                    .map(|p| p.as_str().to_string())
+                    .unwrap_or_else(|| "/".to_string())
+            };
+        let has_user_agent = req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(request_uri)
+            .header(HOST, origin_authority.as_str());
+        if !has_user_agent {
+            builder = builder.header(USER_AGENT, user_agent);
         }
-    };
-    let receive_done = Instant::now();
+        for (k, v) in &req.headers {
+            builder = builder.header(k.as_str(), v.as_str());
+        }
+        let body_bytes = req.body.clone().unwrap_or_default();
+        let request = builder
+            .body(Full::new(body_bytes))
+            .context("constructing hyper Request")?;
 
-    // sending boundary from the IO wrapper. last_write_at marks when the
-    // request finished going out. If somehow not recorded (zero-byte writes
-    // only, which shouldn't happen for HTTP/1.1), fall back to send_start.
-    let last_write = pooled
-        .wire
-        .last_write_at
-        .lock()
-        .unwrap()
-        .unwrap_or(send_start);
-    let sending_ms = last_write
-        .saturating_duration_since(send_start)
-        .as_secs_f64()
-        * 1000.0;
-    let waiting_ms = waiting_done
-        .saturating_duration_since(last_write)
-        .as_secs_f64()
-        * 1000.0;
-    let receiving_ms = receive_done
-        .saturating_duration_since(waiting_done)
-        .as_secs_f64()
-        * 1000.0;
+        // ── sending → waiting → receiving ──────────────────────────────────────
+        let send_start = Instant::now();
+        let response = match pooled.sender.try_send_request(request).await {
+            Ok(response) => response,
+            // cached.take() guarantees at most one retry, always on a fresh socket.
+            Err(err) if reused && err.retryable => {
+                prior_sent = pooled.wire.bytes_written.load(Ordering::Relaxed) - bytes_sent_before;
+                prior_received = pooled.wire.bytes_read.load(Ordering::Relaxed) - bytes_recv_before;
+                continue;
+            }
+            Err(err) => return Err(err.error).context("send_request failed"),
+        };
+        let waiting_done = Instant::now();
 
-    let timings = Timings {
-        blocked: blocked_ms,
-        connecting: connecting_ms,
-        tls_handshaking: tls_handshaking_ms,
-        sending: sending_ms,
-        waiting: waiting_ms,
-        receiving: receiving_ms,
-        duration: start.elapsed().as_secs_f64() * 1000.0,
-    };
+        let status = response.status().as_u16();
+        let headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+            .collect();
+        let should_close =
+            connection_close_requested(&headers) || connection_close_requested(&req.headers);
+        debug_response(&client.config, status, &req.url, &headers);
 
-    let bytes_sent = pooled.wire.bytes_written.load(Ordering::Relaxed) - bytes_sent_before;
-    let bytes_received = pooled.wire.bytes_read.load(Ordering::Relaxed) - bytes_recv_before;
+        // Read the response body with the cap + drain rule. CRUCIAL: even when
+        // we are not buffering bytes (discard mode, or post-cap in buffered mode)
+        // the body is iterated to end-of-stream. Stopping early would leave
+        // pending bytes in hyper's internal buffer; the next request reusing
+        // this pooled connection would either see them as part of its response
+        // or hit a protocol error. Drain failures evict the conn.
+        let response_body = match read_body_with_cap_and_drain(
+            response.into_body(),
+            client.config.discard_response_bodies,
+            client.config.max_response_body_size,
+        )
+        .await
+        {
+            Ok(rb) => rb,
+            Err(e) => {
+                drop(pooled);
+                return Err(e.context("reading response body"));
+            }
+        };
+        let receive_done = Instant::now();
 
-    // Only a fully drained, persistent connection is eligible for reuse.
-    if !client.config.no_connection_reuse && !should_close {
-        client.release(route_key, pooled);
+        // sending boundary from the IO wrapper. last_write_at marks when the
+        // request finished going out. If somehow not recorded (zero-byte writes
+        // only, which shouldn't happen for HTTP/1.1), fall back to send_start.
+        let last_write = pooled
+            .wire
+            .last_write_at
+            .lock()
+            .unwrap()
+            .unwrap_or(send_start);
+        let sending_ms = last_write
+            .saturating_duration_since(send_start)
+            .as_secs_f64()
+            * 1000.0;
+        let waiting_ms = waiting_done
+            .saturating_duration_since(last_write)
+            .as_secs_f64()
+            * 1000.0;
+        let receiving_ms = receive_done
+            .saturating_duration_since(waiting_done)
+            .as_secs_f64()
+            * 1000.0;
+
+        let timings = Timings {
+            blocked: blocked_ms,
+            connecting: connecting_ms,
+            tls_handshaking: tls_handshaking_ms,
+            sending: sending_ms,
+            waiting: waiting_ms,
+            receiving: receiving_ms,
+            duration: start.elapsed().as_secs_f64() * 1000.0,
+        };
+
+        let bytes_sent = pooled.wire.bytes_written.load(Ordering::Relaxed) - bytes_sent_before;
+        let bytes_received = pooled.wire.bytes_read.load(Ordering::Relaxed) - bytes_recv_before;
+
+        // A response can arrive while an upload is still blocked. Give the
+        // driver one turn to finish normal bookkeeping, then discard busy sockets.
+        if !client.config.no_connection_reuse && !should_close {
+            if !pooled.sender.is_ready() {
+                tokio::task::yield_now().await;
+            }
+            if pooled.sender.is_ready() && !pooled.conn_task.is_finished() {
+                IdlePool::put(&client.pool, route_key, pooled, IDLE_TIMEOUT);
+            }
+        }
+
+        return Ok(HttpResponse {
+            status,
+            headers,
+            body: response_body,
+            timings,
+            url: req.url.clone(),
+            data_sent: prior_sent + bytes_sent,
+            data_received: prior_received + bytes_received,
+        });
     }
-
-    Ok(HttpResponse {
-        status,
-        headers,
-        body: response_body,
-        timings,
-        url: req.url,
-        data_sent: bytes_sent,
-        data_received: bytes_received,
-    })
 }
 
-fn redirect_target(response: &HttpResponse, base_url: &str) -> Result<Option<String>> {
-    if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
-        return Ok(None);
+fn follow_redirect(response: &HttpResponse, req: &mut HyperRequest) -> Result<bool> {
+    let status = response.status;
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Ok(false);
     }
-
     let Some(location) = header_value(&response.headers, LOCATION.as_str()) else {
-        return Ok(None);
+        return Ok(false);
     };
-    let base = url::Url::parse(base_url).context("parsing redirect base URL")?;
-    let next = base
-        .join(location)
-        .with_context(|| format!("invalid redirect Location {location:?}"))?;
-    Ok(Some(next.to_string()))
-}
-
-fn redirected_request(mut req: HyperRequest, next_url: String, status: u16) -> HyperRequest {
-    if matches!(status, 301 | 302 | 303) && matches!(req.method, HttpMethod::Post) {
+    let base = url::Url::parse(&req.url).context("parsing redirect base URL")?;
+    let next = base.join(location).context("invalid redirect Location")?;
+    if base.origin() != next.origin() {
+        req.headers.retain(|(name, _)| {
+            ![
+                "authorization",
+                "proxy-authorization",
+                "cookie",
+                "cookie2",
+                "host",
+            ]
+            .iter()
+            .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+        });
+    }
+    if matches!(status, 301..=303) && matches!(req.method, HttpMethod::Post) {
         req.method = HttpMethod::Get;
         req.body = None;
         req.headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("content-type")
         });
     }
-    req.url = next_url;
-    req
+    req.url = next.to_string();
+    Ok(true)
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -895,22 +978,15 @@ fn no_proxy_matches(patterns: &[String], host: &str) -> bool {
     })
 }
 
-fn resolve_connect_target(
-    config: &HyperConfig,
-    host: &str,
-    port: u16,
-) -> Result<(String, ConnectTarget)> {
-    if let Some(mapped) = config.hosts.get(host) {
-        if let Ok(ip) = mapped.parse::<IpAddr>() {
-            check_ip_blacklist(config, ip)?;
-            return Ok((ip.to_string(), ConnectTarget::Ip(SocketAddr::new(ip, port))));
-        }
+fn resolve_connect_target(config: &HyperConfig, host: &str, port: u16) -> Result<ConnectTarget> {
+    if let Some(mapped) = config.hosts.get(host)
+        && let Ok(ip) = mapped.parse::<IpAddr>()
+    {
+        check_ip_blacklist(config, ip)?;
+        return Ok(ConnectTarget::Ip(SocketAddr::new(ip, port)));
     }
 
-    Ok((
-        host.to_string(),
-        ConnectTarget::Host(format!("{host}:{port}")),
-    ))
+    Ok(ConnectTarget::Host(format!("{host}:{port}")))
 }
 
 fn check_blocked_hostname(config: &HyperConfig, host: &str) -> Result<()> {
@@ -1422,11 +1498,18 @@ mod tests {
                     let Ok(stream) = acceptor.accept(stream).await else {
                         return;
                     };
-                    let service = service_fn(|req: Request<Incoming>| async move {
-                        assert_eq!(req.version(), Version::HTTP_2);
-                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
-                            b"h2-good",
-                        ))))
+                    let name = stream
+                        .get_ref()
+                        .1
+                        .server_name()
+                        .unwrap_or("h2-good")
+                        .to_owned();
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let name = name.clone();
+                        async move {
+                            assert_eq!(req.version(), Version::HTTP_2);
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(name))))
+                        }
                     });
                     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                         .serve_connection(TokioIo::new(stream), service)
@@ -1647,6 +1730,222 @@ mod tests {
             resp.data_sent,
             payload.len()
         );
+    }
+
+    // The peer observes EOF when dropping a pooled connection aborts its driver.
+    async fn idle_connection() -> (PooledConn, tokio::io::DuplexStream) {
+        let (socket, peer) = tokio::io::duplex(1024);
+        let (sender, driver) = http1::handshake(TokioIo::new(socket)).await.unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = driver.await;
+        });
+        (
+            PooledConn {
+                sender: PooledSender::Http1(sender),
+                wire: WireMetrics::default(),
+                conn_task,
+            },
+            peer,
+        )
+    }
+
+    async fn assert_closed(mut peer: tokio::io::DuplexStream) {
+        let n = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut [0u8; 1]))
+            .await
+            .expect("idle socket was not closed")
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    fn route(port: u16) -> RouteKey {
+        RouteKey {
+            transport: Transport::Http,
+            origin_host: "example.test".into(),
+            target_port: port,
+            source_ip: None,
+            proxy: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn post_is_retryable_when_hyper_returns_the_unsent_request() {
+        let (socket, _peer) = tokio::io::duplex(1024);
+        let (sender, driver) = http1::handshake(TokioIo::new(socket)).await.unwrap();
+        drop(driver);
+        let request = Request::post("/write")
+            .body(Full::new(Bytes::from_static(b"write")))
+            .unwrap();
+        let failure = PooledSender::Http1(sender)
+            .try_send_request(request)
+            .await
+            .unwrap_err();
+        assert!(failure.retryable);
+    }
+
+    #[tokio::test]
+    async fn pool_evicts_oldest_per_route_then_oldest_per_vu() {
+        let pool = Arc::default();
+        let mut peers = VecDeque::new();
+        for _ in 0..=MAX_IDLE_PER_ROUTE {
+            let (conn, peer) = idle_connection().await;
+            peers.push_back(peer);
+            IdlePool::put(&pool, route(80), conn, IDLE_TIMEOUT);
+        }
+        assert_eq!(pool.lock().unwrap().entries.len(), MAX_IDLE_PER_ROUTE);
+        assert_closed(peers.pop_front().unwrap()).await;
+        for port in 1..=(MAX_IDLE_PER_VU - MAX_IDLE_PER_ROUTE + 1) {
+            let (conn, peer) = idle_connection().await;
+            peers.push_back(peer);
+            IdlePool::put(&pool, route(port as u16), conn, IDLE_TIMEOUT);
+        }
+        assert_eq!(pool.lock().unwrap().entries.len(), MAX_IDLE_PER_VU);
+        assert_closed(peers.pop_front().unwrap()).await;
+        drop(pool);
+        for peer in peers {
+            assert_closed(peer).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_socket_expires_even_when_the_vu_sleeps() {
+        let pool = Arc::default();
+        let (conn, peer) = idle_connection().await;
+        IdlePool::put(&pool, route(80), conn, Duration::from_millis(10));
+        assert_closed(peer).await;
+        assert!(pool.lock().unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_ip_is_stable_across_requests_and_iteration_boundaries() {
+        let base = start_app(Router::new().route("/", get(|| async { "ok" }))).await;
+        let config = TestConfig {
+            local_ips: vec!["127.0.0.1".into(), "::1".into()],
+            ..Default::default()
+        };
+        let root = HyperHttpClient::from_config(&config).unwrap();
+        let first = root.for_vu().unwrap();
+        for _ in 0..3 {
+            let resp = first
+                .send(HttpRequest {
+                    method: HttpMethod::Get,
+                    url: base.clone(),
+                    headers: vec![],
+                    body: None,
+                    timeout: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 200);
+            first.on_iteration_end();
+        }
+        assert_eq!(first.pool.lock().unwrap().entries.len(), 1);
+        assert_eq!(
+            root.for_vu().unwrap().source_ip,
+            Some("::1".parse().unwrap())
+        );
+        assert_eq!(root.for_vu().unwrap().source_ip, first.source_ip);
+    }
+
+    #[tokio::test]
+    async fn tls_hosts_sharing_an_ip_negotiate_separate_server_names() {
+        let base = start_h2_tls_fixture().await;
+        let mut config = TestConfig {
+            insecure_skip_tls_verify: true,
+            ..Default::default()
+        };
+        for name in ["first.test", "second.test"] {
+            config.hosts.insert(name.into(), "127.0.0.1".into());
+        }
+        let mut client = HyperHttpClient::from_config(&config).unwrap();
+        Arc::make_mut(&mut client.config).https_proxy = None;
+        for (name, reused) in [
+            ("first.test", false),
+            ("second.test", false),
+            ("first.test", true),
+        ] {
+            let resp = client
+                .send(HttpRequest {
+                    method: HttpMethod::Get,
+                    url: base.replace("127.0.0.1", name),
+                    headers: vec![],
+                    body: None,
+                    timeout: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                buffered_string(&resp),
+                name,
+                "server must receive the requested SNI"
+            );
+            assert_eq!(resp.timings.tls_handshaking == 0.0, reused);
+        }
+    }
+
+    #[tokio::test]
+    async fn redirects_keep_credentials_only_within_the_same_origin() {
+        async fn echo(headers: HeaderMap) -> String {
+            [
+                "authorization",
+                "proxy-authorization",
+                "cookie",
+                "cookie2",
+                "x-marker",
+            ]
+            .iter()
+            .filter(|&key| headers.contains_key(*key))
+            .copied()
+            .collect::<Vec<_>>()
+            .join(",")
+        }
+        let other = start_app(Router::new().route("/echo", get(echo))).await;
+        let base = start_app(
+            Router::new()
+                .route("/echo", get(echo))
+                .route(
+                    "/same",
+                    get(|| async { (StatusCode::FOUND, [("location", "/echo")]) }),
+                )
+                .route(
+                    "/other",
+                    get(move || async move {
+                        (
+                            StatusCode::TEMPORARY_REDIRECT,
+                            [("location", format!("{other}/echo"))],
+                        )
+                    }),
+                ),
+        )
+        .await;
+        let client = HyperHttpClient::new();
+        for (path, expected) in [
+            (
+                "same",
+                "authorization,proxy-authorization,cookie,cookie2,x-marker",
+            ),
+            ("other", "x-marker"),
+        ] {
+            let resp = client
+                .send(HttpRequest {
+                    method: HttpMethod::Get,
+                    url: format!("{base}/{path}"),
+                    headers: [
+                        "AUTHORIZATION",
+                        "proxy-Authorization",
+                        "cOoKiE",
+                        "Cookie2",
+                        "X-Marker",
+                    ]
+                    .into_iter()
+                    .map(|name| (name.to_string(), "test".into()))
+                    .collect(),
+                    body: None,
+                    timeout: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(buffered_string(&resp), expected);
+        }
     }
 
     #[tokio::test]
@@ -2377,10 +2676,15 @@ mod tests {
         {
             Ok(()) => alternate,
             Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
-                assert_eq!(second.next_source_ip(), Some(alternate));
+                assert_eq!(second.source_ip, Some(alternate));
                 addr.ip()
             }
             Err(e) => panic!("probing secondary loopback address: {e}"),
+        };
+        let second = if expected == alternate {
+            second
+        } else {
+            client.for_vu().unwrap()
         };
         let r2 = second.send(req()).await.unwrap();
         let p1 = rx.recv().await.unwrap();
@@ -2485,7 +2789,7 @@ mod tests {
 
         let base = RouteKey {
             transport: Transport::Http,
-            target_host: "example.com".to_string(),
+            origin_host: "example.com".to_string(),
             target_port: 80,
             source_ip: None,
             proxy: None,
@@ -2496,7 +2800,7 @@ mod tests {
 
         // Different host → distinct.
         let mut other_host = base.clone();
-        other_host.target_host = "other.com".to_string();
+        other_host.origin_host = "other.com".to_string();
         assert_ne!(base, other_host);
 
         // Different port → distinct.

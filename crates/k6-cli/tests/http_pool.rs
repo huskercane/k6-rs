@@ -1,16 +1,18 @@
 //! Exercise the CLI's real coroutine runtimes. Record complete requests by
 //! connection independently of the client's success/failure metrics.
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
-async fn serve(socket: TcpStream) -> Vec<String> {
+async fn serve(socket: TcpStream, after_upload: Arc<Notify>) -> Vec<String> {
     let mut socket = BufReader::new(socket);
     let mut arrivals = Vec::new();
     let mut line = String::new();
@@ -42,6 +44,12 @@ async fn serve(socket: TcpStream) -> Vec<String> {
             return arrivals;
         }
         arrivals.push(id.unwrap_or_else(|| path.clone()));
+        if path == "/lost-always" || (path == "/lost-on-reuse" && arrivals.len() > 1) {
+            return arrivals;
+        }
+        if path == "/after" {
+            after_upload.notify_one();
+        }
         if path == "/hang" {
             // Never respond. The VU's shutdown must close the socket.
             let mut byte = [0];
@@ -52,6 +60,13 @@ async fn serve(socket: TcpStream) -> Vec<String> {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
             .await
             .unwrap();
+        if path == "/upload" {
+            // Keep the socket open without reading the rest of the upload.
+            timeout(Duration::from_secs(4), after_upload.notified())
+                .await
+                .expect("next GET blocked behind an incomplete upload");
+            return arrivals;
+        }
         if path == "/idle" {
             sleep(Duration::from_millis(10)).await;
             return arrivals;
@@ -78,13 +93,14 @@ async fn run(source: &str, requests: usize, errors: usize) -> Vec<Vec<String>> {
         .arg(&script)
         .kill_on_drop(true);
     let mut sockets = JoinSet::new();
+    let after_upload = Arc::new(Notify::new());
     let mut output = std::pin::pin!(cmd.output());
     let result = timeout(Duration::from_secs(60), async {
         loop {
             tokio::select! {
                 result = &mut output => break result.unwrap(),
                 accepted = listener.accept() => {
-                    sockets.spawn(serve(accepted.unwrap().0));
+                    sockets.spawn(serve(accepted.unwrap().0, after_upload.clone()));
                 }
             }
         }
@@ -177,6 +193,48 @@ export default function() {{ http.get(base + '/a'); http.get(base + '/b'); }}
             assert_eq!(connections, [["/a", "/b"], ["/a", "/b"]]);
         }
     }
+}
+
+#[tokio::test]
+async fn early_response_to_a_blocked_upload_does_not_stall_the_next_get() {
+    let connections = run(
+        r#"
+export const options = { iterations: 1, vus: 1 };
+export default function() {
+    http.post(base + '/upload', 'x'.repeat(8 * 1024 * 1024));
+    http.get(base + '/after');
+}
+"#,
+        2,
+        0,
+    )
+    .await;
+    assert_eq!(connections, [["/after"], ["/upload"]]);
+}
+
+#[tokio::test]
+async fn retries_a_failed_reused_get_once_on_a_fresh_socket() {
+    let connections = run(
+        r#"
+export const options = { iterations: 1, vus: 1 };
+export default function() {
+    http.get(base + '/ready');
+    http.get(base + '/lost-on-reuse');
+    http.get(base + '/lost-always');
+}
+"#,
+        3,
+        1,
+    )
+    .await;
+    assert_eq!(
+        connections,
+        [
+            vec!["/lost-always"],
+            vec!["/lost-on-reuse", "/lost-always"],
+            vec!["/ready", "/lost-on-reuse"],
+        ]
+    );
 }
 
 #[tokio::test]

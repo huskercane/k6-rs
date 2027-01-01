@@ -162,9 +162,11 @@ Use `--out json=file.json` for a stream of samples. Check the diagnostics sideca
 
 ### Networking Options
 
-The default Hyper client reuses connections within each VU. `noVUConnectionReuse` closes idle connections after each iteration. `noConnectionReuse` disables reuse even within an iteration. The optional reqwest backend still uses a shared pool and does not implement `noVUConnectionReuse`.
+The default Hyper client assigns one source address per VU round-robin from `localIPs` when configured. Each VU keeps up to two idle connections per route and four total. Idle connections expire after 30 seconds. `noVUConnectionReuse` closes idle connections after each iteration. `noConnectionReuse` disables reuse even within an iteration. The optional reqwest backend still uses a shared pool and does not implement `noVUConnectionReuse`.
 
-Both clients verify TLS certificates by default. The CLI warns when `insecureSkipTLSVerify` disables verification for a run.
+Both clients verify TLS certificates by default. Hyper warns when `insecureSkipTLSVerify` disables verification for a run. The optional reqwest backend requires verification and rejects that option at startup.
+
+Hyper pools connections by the original hostname even when several hosts map to one IP. Cross-origin redirects strip authorization and cookie headers. If a reused connection fails before response headers arrive, Hyper can try a fresh connection once for an idempotent request or a request that Hyper confirms was never dispatched. A dispatched POST is never automatically retried after a transport error.
 
 Other settings include `tlsVersion`, `maxRedirects`, `userAgent`, `hosts`, `blacklistIPs`, `blockHostnames`, `httpDebug` and `localIPs`. Set `HTTP_PROXY` or `HTTPS_PROXY` to use a proxy.
 
@@ -453,7 +455,7 @@ k6-rs run [OPTIONS] <SCRIPT>
 ### HTTP & Networking
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--insecure-skip-tls-verify` | | Skip TLS certificate verification |
+| `--insecure-skip-tls-verify` | | Skip TLS certificate verification (Hyper only) |
 | `--no-connection-reuse` | | Disable keep-alive connections |
 | `--no-vu-connection-reuse` | | Close idle Hyper connections between iterations |
 | `--max-redirects` | | Follow at most N redirects |

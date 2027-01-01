@@ -35,6 +35,15 @@ async fn serve(socket: TcpStream, after_upload: Arc<Notify>) -> Vec<String> {
                 id = Some(value.trim().to_owned());
             }
         }
+        if let Some(port) = path.strip_prefix("/redirect/") {
+            let port = port.parse::<u16>().unwrap();
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/\r\nContent-Length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            arrivals.push(path);
+            continue;
+        }
         if path == "/write" {
             // The server accepted the entire POST but lost its response.
             let mut body = [0; 5];
@@ -268,6 +277,55 @@ export default function() {{
         .await;
         assert_eq!(connections.len(), 6, "{option}");
     }
+}
+
+#[tokio::test]
+async fn redirected_cookie_options_and_headers_obey_the_same_hostname_boundary() {
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = target.local_addr().unwrap().port();
+    let source = r#"
+export const options = { iterations: 1, hosts: {'other.test': '127.0.0.1'} };
+export default function() {
+    for (const origin of [base, base.replace('127.0.0.1', 'other.test')]) {
+        const url = origin + '/redirect/PORT';
+        http.get(url, {headers: {Authorization: 'test', Cookie: 'id=header'}});
+        http.get(url, {headers: {Authorization: 'test'}, cookies: {id: 'option'}});
+    }
+}
+"#
+    .replace("PORT", &port.to_string());
+    let observe = async {
+        for expected in [Some("id=header"), Some("id=option"), None, None] {
+            let (socket, _) = target.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            let mut auth = None;
+            let mut cookie = None;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("authorization") {
+                        auth = Some(value.trim().to_owned());
+                    } else if name.eq_ignore_ascii_case("cookie") {
+                        cookie = Some(value.trim().to_owned());
+                    }
+                }
+            }
+            assert_eq!(auth.as_deref(), expected.map(|_| "test"));
+            assert_eq!(cookie.as_deref(), expected);
+            reader
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    };
+    let (_, ()) = tokio::join!(run(&source, 4, 0), async {
+        timeout(Duration::from_secs(10), observe).await.unwrap();
+    });
 }
 
 #[tokio::test]

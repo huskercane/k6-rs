@@ -25,6 +25,12 @@ Run `cargo test --release --locked -p k6-rs --test http_pool -- --include-ignore
 
 The suite also covers staggered VU completion, overlapping scenarios, idle peer closes and both reuse options. The `profiling/baseline/wire.js` probe used three workload connections with `noVUConnectionReuse` in both Hyper and k6 v2.4.0. The separate [method and redirect differences](https://github.com/huskercane/k6-rs/issues/23) remain.
 
+### Redirect cookies
+
+The Hyper client handles a raw `Cookie` header and `params.cookies` consistently. It retains both, along with `Authorization`, on redirects to the initial hostname or its subdomains, including across ports. Once stripped on a redirect elsewhere, credentials stay removed.
+
+In a local HTTP/1.1 test with two ports, Grafana k6 v2.4.0 retained `Authorization` and `params.cookies` on a port change but dropped the raw `Cookie` header. It also reapplied `params.cookies` on an unrelated host. The CLI test deliberately checks that k6-rs strips both forms on that hop.
+
 ### Reproducing the pool limits
 
 Build with `cargo build --release --locked -p k6-rs`, then run `node profiling/baseline/pool.cjs` with Grafana k6 on PATH. Optionally pass paths to the binaries to compare as positional arguments. The probe uses a loopback HTTP/1.1 server, 20 iterations per VU, a 1 ms response delay and 2 ms between scheduled VU starts. Without staggering, two k6 comparison runs hit connection resets at 50 VUs. The table shows accepted sockets from one complete staggered comparison on macOS arm64.

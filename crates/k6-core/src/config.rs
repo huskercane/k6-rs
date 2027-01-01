@@ -398,7 +398,8 @@ pub fn parse_options(options: &Value) -> Result<TestConfig> {
     }
 
     if let Some(v) = obj.get("thresholds") {
-        config.thresholds = parse_thresholds(v)?;
+        config.thresholds = parse_thresholds(v)
+            .map_err(|error| crate::thresholds::InvalidThreshold(format!("{error:#}")))?;
     }
 
     if let Some(scenarios) = obj.get("scenarios") {

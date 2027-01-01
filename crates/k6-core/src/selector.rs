@@ -53,9 +53,7 @@ pub enum SelectorParseError {
     InvalidName(String),
     /// A tag pair didn't contain exactly one `:`, had an empty key, had a
     /// reserved character (`{`, `}`, `:`, `,`) inside the key or value
-    /// beyond the single separator `:`, or repeated a key already present.
-    /// The inner string is a short diagnostic — either the offending pair
-    /// or `"duplicate key: <key>"`.
+    /// beyond the single separator `:`. The inner string is the offending pair.
     MalformedTagPair(String),
 }
 
@@ -193,14 +191,7 @@ impl MetricSelector {
                                 pair_trim.to_string(),
                             ));
                         }
-                        // Duplicate key check: previously a second
-                        // `{a:2}` after `{a:1}` silently overwrote the
-                        // first. The grammar doesn't permit it.
-                        if tags.contains_key(key) {
-                            return Err(SelectorParseError::MalformedTagPair(format!(
-                                "duplicate key: {key}"
-                            )));
-                        }
+                        // As in k6, the last of a repeated key wins.
                         tags.insert(key.to_string(), value.to_string());
                     }
                 }
@@ -473,20 +464,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_duplicate_tag_key() {
-        // CG-5 follow-up: BTreeMap::insert previously silently overwrote
-        // the first value for the same key. `name{a:1,a:2}` is now a
-        // hard error.
-        let err = MetricSelector::parse("name{a:1,a:2}").unwrap_err();
-        match err {
-            SelectorParseError::MalformedTagPair(d) => {
-                assert!(
-                    d.contains("duplicate"),
-                    "diagnostic should mention duplicate: {d:?}"
-                );
-                assert!(d.contains('a'), "diagnostic should name the key: {d:?}");
-            }
-            other => panic!("expected MalformedTagPair, got {other:?}"),
-        }
+    fn the_last_of_a_repeated_tag_key_wins() {
+        let selector = MetricSelector::parse("name{a:1,a:2}").unwrap();
+        assert_eq!(selector.canonical(), "name{a:2}");
     }
 }

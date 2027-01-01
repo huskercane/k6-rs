@@ -248,7 +248,8 @@ async fn high_tag_cardinality_does_not_affect_thresholds() {
             thresholds: {{
                 http_reqs: ['count==300'],
                 'http_reqs{{id:299}}': ['count==1'],
-                'http_req_duration{{id:299}}': ['count==1'],
+                // Without samples this would be 0.
+                'http_req_duration{{id:299}}': ['max>0'],
                 'http_reqs{{method:GET}}': ['count==300'],
             }},
         }};

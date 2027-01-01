@@ -292,3 +292,95 @@ fn summary_and_stream_keep_every_sample() {
     assert_eq!(samples("ok"), expected(&[(0.0, "west -"), (0.5, "- -")]));
     assert_eq!(samples("depth"), expected(&[(-2.5, "west -")]));
 }
+
+/// Run a script with one metric of each type and these thresholds.
+fn run_with_thresholds(thresholds: &str, args: &[&str]) -> (Option<i32>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.js");
+    let script = format!(
+        "import {{ Counter, Trend, Rate, Gauge }} from 'k6/metrics';
+         const c = new Counter('orders'); const t = new Trend('lat');
+         const r = new Rate('ok'); const g = new Gauge('depth');
+         if (__VU > 0) {{ new Counter('late'); }}
+         export const options = {{ vus: 1, iterations: 1, thresholds: {{ {thresholds} }} }};
+         export function setup() {{ console.log('SETUP_RAN'); }}
+         export default function () {{ console.log('VU_RAN'); c.add(1); }}"
+    );
+    std::fs::write(&path, script).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_k6-rs"))
+        .arg("run")
+        .args(args)
+        .arg(&path)
+        .output()
+        .unwrap();
+    let log = [output.stdout, output.stderr].concat();
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&log).into_owned(),
+    )
+}
+
+#[test]
+fn invalid_thresholds_stop_the_run_before_setup() {
+    for thresholds in [
+        "nosuch: ['count<1']",
+        "'nosuch{a:1}': ['count<1']",
+        "nosuch: []",
+        // Exists only in VUs, so init does not know it.
+        "late: ['count<1']",
+        "orders: ['count<<1']",
+        "orders: ['count']",
+        "orders: ['']",
+        "orders: ['count=1']",
+        "orders: ['count<5', 'foo<5']",
+        "orders: [{ threshold: 'count<<1', abortOnFail: true }]",
+        "orders: [{ abortOnFail: true }]",
+        "orders: [5]",
+        "orders: ['p(95)<1']",
+        "depth: ['min<1']",
+        "ok: ['value<1']",
+        "lat: ['count==3']",
+        "lat: ['p(101)<1']",
+        "http_reqs: ['avg<1']",
+        "'orders{}': ['count<5']",
+        "'orders{w:}': ['count<5']",
+        "'orders{w:a,}': ['count<5']",
+        "'orders{w:a': ['count<5']",
+        "'orders {w:a}': ['count<5']",
+    ] {
+        let (code, log) = run_with_thresholds(thresholds, &[]);
+        assert_eq!(code, Some(104), "{thresholds}: {log}");
+        for unexpected in ["SETUP_RAN", "VU_RAN"] {
+            assert!(!log.contains(unexpected), "{thresholds}: {log}");
+        }
+    }
+}
+
+#[test]
+fn valid_thresholds_need_no_samples() {
+    let (code, log) = run_with_thresholds(
+        "orders: ['count < 5', 'rate>=0'], depth: ['value<5'], ok: ['rate>0.9'],
+         lat: ['avg<5', 'min<5', 'max<5', 'med<5', 'p(0)<5', 'p(99.99)<5'],
+         'orders{w:a:b}': ['count<5'], 'orders{w:\"\"}': ['count<5'],
+         'orders{w:a,w:b}': ['count<5'],
+         http_reqs: ['count>=0'], http_req_failed: ['rate<1'], checks: ['rate>0.5'],
+         'http_req_duration{status:200}': ['p(95)<5'], http_req_tls_handshaking: ['max<5'],
+         data_sent: ['count>=0'], data_received: ['count>=0'], vus: ['value<5'],
+         vus_max: ['value<5'], iterations: ['count>0'], iteration_duration: ['avg<5000'],
+         dropped_iterations: ['count<5'], group_duration: ['avg<5'],
+         ws_sessions: ['count>=0'], ws_msgs_sent: ['count>=0'],
+         ws_msgs_received: ['count>=0'], ws_ping: ['avg<5'], ws_connecting: ['avg<5'],
+         ws_session_duration: ['avg<5'], grpc_req_duration: ['avg<5']",
+        &[],
+    );
+    assert_eq!(code, Some(PASS), "{log}");
+}
+
+#[test]
+fn no_thresholds_skips_validation() {
+    for thresholds in ["nosuch: ['count<1']", "orders: ['count<<1']"] {
+        let (code, log) = run_with_thresholds(thresholds, &["--no-thresholds"]);
+        assert_eq!(code, Some(PASS), "{thresholds}: {log}");
+        assert!(log.contains("VU_RAN"), "{log}");
+    }
+}

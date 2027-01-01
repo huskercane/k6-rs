@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::metrics::MetricsSnapshot;
+use crate::output::event_stream::MetricKind;
 use crate::selector::MetricSelector;
 
 /// CG-4: a single threshold's configuration, parsed from either the legacy
@@ -113,6 +114,105 @@ enum ThresholdOp {
     Gte,
     Eq,
     Neq,
+}
+
+/// A threshold that can never be evaluated. k6 exits 104 before the run for these.
+#[derive(Debug)]
+pub struct InvalidThreshold(pub String);
+
+impl std::fmt::Display for InvalidThreshold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid threshold: {}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidThreshold {}
+
+/// Check that each threshold names a metric in `kinds` and has an expression that the
+/// metric's type supports. Otherwise it would evaluate as 0, and might pass.
+pub fn validate(
+    thresholds: &HashMap<String, Vec<Threshold>>,
+    kinds: &HashMap<String, MetricKind>,
+) -> Result<(), InvalidThreshold> {
+    let mut metrics: Vec<_> = thresholds.iter().collect();
+    metrics.sort_by_key(|(metric, _)| *metric);
+    for (metric, conditions) in metrics {
+        // Look the name up as written. The selector parser ignores spaces around it.
+        let name = metric.split('{').next().unwrap_or(metric);
+        let Some(kind) = kinds.get(name) else {
+            return Err(InvalidThreshold(format!("no metric named {name:?}")));
+        };
+        MetricSelector::parse(metric)
+            .map_err(|error| InvalidThreshold(format!("{metric:?}: {error}")))?;
+        if has_empty_tag(metric) {
+            return Err(InvalidThreshold(format!(
+                "{metric:?}: a tag needs a name and a value, and an empty value needs quotes"
+            )));
+        }
+        for Threshold { expression, .. } in conditions {
+            let Some(condition) = parse_condition(expression) else {
+                return Err(InvalidThreshold(format!(
+                    "{expression:?} on {metric:?}: expected an aggregation method, an \
+                     operator and a number, such as {:?}",
+                    example(*kind)
+                )));
+            };
+            if !condition.stat.applies_to(*kind) {
+                return Err(InvalidThreshold(format!(
+                    "{expression:?} on {metric:?}: a {} metric supports {}",
+                    kind.as_str(),
+                    supported(*kind)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a selector that parses has no tags in its braces, or a value with nothing
+/// after the colon. The parser allows both, because it also reads the names of stored
+/// series, which have no quotes around an empty value.
+fn has_empty_tag(metric: &str) -> bool {
+    let Some((_, tags)) = metric.trim_end().split_once('{') else {
+        return false;
+    };
+    tags.strip_suffix('}')
+        .unwrap_or(tags)
+        .split(',')
+        .any(|tag| {
+            tag.split_once(':')
+                .is_none_or(|(_, value)| value.trim().is_empty())
+        })
+}
+
+fn supported(kind: MetricKind) -> &'static str {
+    match kind {
+        MetricKind::Counter => "count and rate",
+        MetricKind::Gauge => "value",
+        MetricKind::Rate => "rate",
+        MetricKind::Trend => "avg, min, max, med and p(N)",
+    }
+}
+
+fn example(kind: MetricKind) -> &'static str {
+    match kind {
+        MetricKind::Counter => "count<100",
+        MetricKind::Gauge => "value<100",
+        MetricKind::Rate => "rate<0.01",
+        MetricKind::Trend => "p(95)<200",
+    }
+}
+
+impl ThresholdStat {
+    fn applies_to(&self, kind: MetricKind) -> bool {
+        use ThresholdStat::*;
+        match kind {
+            MetricKind::Counter => matches!(self, Count | Rate),
+            MetricKind::Gauge => matches!(self, Value),
+            MetricKind::Rate => matches!(self, Rate),
+            MetricKind::Trend => matches!(self, Avg | Min | Max | Med | Percentile(_)),
+        }
+    }
 }
 
 /// Evaluate all thresholds against a metrics snapshot.
@@ -377,7 +477,9 @@ fn parse_stat(s: &str) -> Option<ThresholdStat> {
         _ if s.starts_with("p(") && s.ends_with(')') => {
             let inner = &s[2..s.len() - 1];
             let p: f64 = inner.parse().ok()?;
-            Some(ThresholdStat::Percentile(p))
+            (0.0..=100.0)
+                .contains(&p)
+                .then_some(ThresholdStat::Percentile(p))
         }
         _ => None,
     }
@@ -1136,5 +1238,85 @@ mod tests {
             .unwrap();
         assert!(!heavy.passed);
         assert!((heavy.actual_value - 3000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn invalid_thresholds_are_reported_with_the_reason() {
+        let registry = crate::metrics::MetricsRegistry::new();
+        registry.register("orders", MetricKind::Counter, "default");
+        let check = |metric: &str, expression: &str| {
+            let threshold = Threshold::from_expression(expression);
+            let thresholds = HashMap::from([(metric.to_owned(), vec![threshold])]);
+            validate(&thresholds, &registry.kinds())
+                .err()
+                .map(|e| e.to_string())
+        };
+        for (metric, expression, reason) in [
+            ("nosuch", "count<1", r#"no metric named "nosuch""#),
+            (" orders", "count<1", r#"no metric named " orders""#),
+            ("orders", "count<<1", r#"such as "count<100""#),
+            (
+                "orders",
+                "p(95)<1",
+                "a counter metric supports count and rate",
+            ),
+            ("vus", "max<1", "a gauge metric supports value"),
+            ("checks", "value<1", "a rate metric supports rate"),
+            ("http_req_duration", "p(101)<1", r#"such as "p(95)<200""#),
+            (
+                "http_req_duration",
+                "count<1",
+                "supports avg, min, max, med and p(N)",
+            ),
+            ("orders{}", "count<1", "a tag needs a name and a value"),
+            ("orders{w:}", "count<1", "a tag needs a name and a value"),
+            ("orders{w:a", "count<1", "unbalanced braces"),
+        ] {
+            let error = check(metric, expression).unwrap_or_default();
+            assert!(error.contains(reason), "{metric} {expression}: {error}");
+        }
+        assert_eq!(check(r#"orders{w:"",v:a:b}"#, " count <= 1e3 "), None);
+    }
+
+    /// A built-in metric that is missing here could not have thresholds.
+    #[test]
+    fn every_recorded_builtin_has_a_kind() {
+        let m = crate::metrics::BuiltinMetrics::new();
+        m.set_vus(1);
+        m.set_vus_max(1);
+        m.record_iteration(1.0);
+        m.record_dropped_iteration();
+        m.record_check("c", "", true);
+        m.record_group_duration("::g", 1.0);
+        m.record_http_request(&Default::default(), false);
+        m.record_ws_session(1.0, &[]);
+        m.record_ws_connecting(1.0, &[]);
+        m.record_ws_msg_sent(&[]);
+        m.record_ws_msg_received(&[]);
+        m.record_ws_ping(1.0, &[]);
+        m.record_grpc_request(1.0, &[]);
+        let snapshot = m.registry.snapshot(1.0);
+        let kinds = m.registry.kinds();
+        let recorded = |names: Vec<&String>, kind| {
+            for name in names {
+                assert_eq!(kinds.get(name), Some(&kind), "{name}");
+            }
+        };
+        recorded(
+            snapshot.counters.iter().map(|c| &c.0).collect(),
+            MetricKind::Counter,
+        );
+        recorded(
+            snapshot.gauges.iter().map(|g| &g.0).collect(),
+            MetricKind::Gauge,
+        );
+        recorded(
+            snapshot.rates.iter().map(|r| &r.0).collect(),
+            MetricKind::Rate,
+        );
+        recorded(
+            snapshot.trends.iter().map(|t| &t.0).collect(),
+            MetricKind::Trend,
+        );
     }
 }

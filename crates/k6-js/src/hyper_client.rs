@@ -174,6 +174,7 @@ struct HyperConfig {
 
     // Phase 1 — when true, bypass pool acquire/release entirely.
     no_connection_reuse: bool,
+    no_vu_connection_reuse: bool,
 
     // Phase 1 — replaces the hardcoded default user-agent if set.
     user_agent_override: Option<HeaderValue>,
@@ -206,9 +207,9 @@ struct HyperConfig {
 
 /// Hyper-backed HTTP client. See module docs.
 pub struct HyperHttpClient {
-    config: HyperConfig,
+    config: Arc<HyperConfig>,
     user_agent: HeaderValue,
-    local_ip_index: AtomicUsize,
+    local_ip_index: Arc<AtomicUsize>,
     /// Per-[`RouteKey`] pool of idle connections. A connection whose previous
     /// request **and** subsequent body drain both completed without error is
     /// returned here and reused by the next caller. Not size-bounded —
@@ -266,6 +267,7 @@ impl HyperHttpClient {
             max_response_body_size: DEFAULT_MAX_RESPONSE_BODY_SIZE,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             no_connection_reuse: config.no_connection_reuse,
+            no_vu_connection_reuse: config.no_vu_connection_reuse,
             user_agent_override,
             blacklist_ips,
             block_hostnames: config.block_hostnames.clone(),
@@ -287,9 +289,9 @@ impl HyperHttpClient {
             .unwrap_or_else(|| HeaderValue::from_static(DEFAULT_USER_AGENT));
 
         Ok(Self {
-            config: hcfg,
+            config: Arc::new(hcfg),
             user_agent,
-            local_ip_index: AtomicUsize::new(0),
+            local_ip_index: Arc::new(AtomicUsize::new(0)),
             pool: Mutex::new(HashMap::new()),
         })
     }
@@ -302,9 +304,19 @@ impl HyperHttpClient {
         Some(self.config.local_ips[idx])
     }
 
-    fn try_acquire(&self, key: &RouteKey) -> Option<PooledConn> {
-        let mut pool = self.pool.lock().unwrap();
-        pool.get_mut(key).and_then(|v| v.pop())
+    async fn acquire(&self, key: &RouteKey) -> Option<PooledConn> {
+        if self.config.no_connection_reuse {
+            return None;
+        }
+        loop {
+            // Release the lock before waiting for the driver. A drained body
+            // can become visible before Hyper is ready for the next request.
+            let mut conn = self.pool.lock().unwrap().get_mut(key)?.pop()?;
+            if !conn.conn_task.is_finished() && conn.sender.ready().await.is_ok() {
+                return Some(conn);
+            }
+            // An idle peer may have closed. No request has been sent yet.
+        }
     }
 
     fn release(&self, key: RouteKey, conn: PooledConn) {
@@ -343,6 +355,13 @@ impl PooledSender {
         }
     }
 
+    async fn ready(&mut self) -> hyper::Result<()> {
+        match self {
+            Self::Http1(sender) => sender.ready().await,
+            Self::Http2(sender) => sender.ready().await,
+        }
+    }
+
     async fn send_request(
         &mut self,
         request: Request<Full<Bytes>>,
@@ -360,19 +379,27 @@ enum ConnectionProtocol {
     Http2,
 }
 
-/// Runtime-selectable HTTP client. Wraps either the production reqwest path
-/// or the hyper-level spike; the rest of the runtime stays monomorphised on
-/// a single concrete type. Selected by `K6RS_HTTP_CLIENT=hyper` in
-/// `crates/k6-cli/src/main.rs` — defaults to reqwest.
-///
-/// This enum exists so we can A/B the two paths from the conformance harness
-/// without forking the entire run loop into two generic instantiations.
+/// Hyper is the default. Set `K6RS_HTTP_CLIENT=reqwest` for the fallback.
 pub enum AnyHttpClient {
     Reqwest(ReqwestHttpClient),
     Hyper(HyperHttpClient),
 }
 
 impl HttpClient for AnyHttpClient {
+    fn for_vu(&self) -> Option<Self> {
+        match self {
+            Self::Hyper(c) => c.for_vu().map(Self::Hyper),
+            Self::Reqwest(c) => c.for_vu().map(Self::Reqwest),
+        }
+    }
+
+    fn on_iteration_end(&self) {
+        match self {
+            Self::Hyper(c) => c.on_iteration_end(),
+            Self::Reqwest(c) => c.on_iteration_end(),
+        }
+    }
+
     fn send(
         &self,
         req: HttpRequest,
@@ -480,6 +507,23 @@ where
 }
 
 impl HttpClient for HyperHttpClient {
+    fn for_vu(&self) -> Option<Self> {
+        // Drivers are spawned on the VU's loop runtime. Never lend its
+        // sockets to a different VU, which may outlive that runtime.
+        Some(Self {
+            config: self.config.clone(),
+            user_agent: self.user_agent.clone(),
+            local_ip_index: self.local_ip_index.clone(),
+            pool: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn on_iteration_end(&self) {
+        if self.config.no_vu_connection_reuse {
+            self.pool.lock().unwrap().clear();
+        }
+    }
+
     fn send(
         &self,
         req: HttpRequest,
@@ -578,23 +622,8 @@ async fn send_once(
     // request reuses an existing TCP connection. On a miss, do the DNS+TCP
     // dance and record real timings for those phases.
     let (mut pooled, blocked_ms, connecting_ms, tls_handshaking_ms) =
-        if !client.config.no_connection_reuse {
-            if let Some(p) = client.try_acquire(&route_key) {
-                (p, 0.0, 0.0, 0.0)
-            } else {
-                open_connection(
-                    &connect_target,
-                    source_ip,
-                    transport,
-                    &host,
-                    proxy
-                        .as_ref()
-                        .filter(|_| transport == Transport::Https)
-                        .map(|_| origin_authority.as_str()),
-                    &client.config,
-                )
-                .await?
-            }
+        if let Some(conn) = client.acquire(&route_key).await {
+            (conn, 0.0, 0.0, 0.0)
         } else {
             open_connection(
                 &connect_target,
@@ -621,9 +650,7 @@ async fn send_once(
     // and set Host explicitly so the request line matches the on-wire form.
     let method = hyper_method(&req.method);
     debug_request(&client.config, method.as_str(), &req.url, &req.headers);
-    let request_uri = if pooled.sender.protocol() == ConnectionProtocol::Http2 {
-        req.url.clone()
-    } else if proxy.is_some() {
+    let request_uri = if pooled.sender.protocol() == ConnectionProtocol::Http2 || proxy.is_some() {
         req.url.clone()
     } else {
         uri.path_and_query()
@@ -651,18 +678,13 @@ async fn send_once(
 
     // ── sending → waiting → receiving ──────────────────────────────────────
     let send_start = Instant::now();
-    let response_result = pooled.sender.send_request(request).await;
-
-    // If send_request failed on a pooled connection, the connection is dead.
-    // Drop the PooledConn (its Drop aborts the conn task) so it never returns
-    // to the pool. The error propagates; the next caller will open fresh.
-    let response = match response_result {
-        Ok(r) => r,
-        Err(e) => {
-            drop(pooled);
-            return Err(anyhow::Error::from(e).context("send_request failed"));
-        }
-    };
+    // Once dispatched, even a failed request may have reached the server.
+    // Propagate the error and drop the connection without replaying it.
+    let response = pooled
+        .sender
+        .send_request(request)
+        .await
+        .context("send_request failed")?;
     let waiting_done = Instant::now();
 
     let status = response.status().as_u16();
@@ -671,7 +693,8 @@ async fn send_once(
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
-    let should_close = connection_close_requested(&headers);
+    let should_close =
+        connection_close_requested(&headers) || connection_close_requested(&req.headers);
     debug_response(&client.config, status, &req.url, &headers);
 
     // Read the response body with the cap + drain rule. CRUCIAL: even when
@@ -730,14 +753,8 @@ async fn send_once(
     let bytes_sent = pooled.wire.bytes_written.load(Ordering::Relaxed) - bytes_sent_before;
     let bytes_received = pooled.wire.bytes_read.load(Ordering::Relaxed) - bytes_recv_before;
 
-    // Return the connection to the pool for reuse. Send + drain both
-    // completed without error, so the connection is assumed healthy for
-    // HTTP/1.1 keep-alive. If the server actually sent `Connection: close`,
-    // the next caller's send_request will fail and trigger the drop-on-err
-    // path above; the pool self-heals one mistake at a time.
-    if client.config.no_connection_reuse || should_close {
-        drop(pooled);
-    } else {
+    // Only a fully drained, persistent connection is eligible for reuse.
+    if !client.config.no_connection_reuse && !should_close {
         client.release(route_key, pooled);
     }
 
@@ -1782,7 +1799,7 @@ mod tests {
         let mut config = TestConfig::default();
         config.insecure_skip_tls_verify = true;
         let mut client = HyperHttpClient::from_config(&config).unwrap();
-        client.config.https_proxy = Some(parse_http_proxy(&proxy_url).unwrap());
+        Arc::make_mut(&mut client.config).https_proxy = Some(parse_http_proxy(&proxy_url).unwrap());
 
         let resp = client
             .send(HttpRequest {
@@ -2346,15 +2363,31 @@ mod tests {
             timeout: None,
         };
 
-        let r1 = client.send(req()).await.unwrap();
-        let r2 = client.send(req()).await.unwrap();
+        let first = client.for_vu().unwrap();
+        let second = client.for_vu().unwrap();
+        let r1 = first.send(req()).await.unwrap();
+        // macOS requires an explicit loopback alias for 127.0.0.2. Verify
+        // cross-VU selection directly there, then bind the next address.
+        let alternate = "127.0.0.2".parse::<IpAddr>().unwrap();
+        let expected = match TcpSocket::new_v4()
+            .unwrap()
+            .bind(SocketAddr::new(alternate, 0))
+        {
+            Ok(()) => alternate,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                assert_eq!(second.next_source_ip(), Some(alternate));
+                addr.ip()
+            }
+            Err(e) => panic!("probing secondary loopback address: {e}"),
+        };
+        let r2 = second.send(req()).await.unwrap();
         let p1 = rx.recv().await.unwrap();
         let p2 = rx.recv().await.unwrap();
 
         assert_eq!(r1.status, 200);
         assert_eq!(r2.status, 200);
         assert_eq!(p1, "127.0.0.1".parse::<IpAddr>().unwrap());
-        assert_eq!(p2, "127.0.0.2".parse::<IpAddr>().unwrap());
+        assert_eq!(p2, expected);
     }
 
     #[test]
@@ -2409,7 +2442,7 @@ mod tests {
         });
 
         let mut client = HyperHttpClient::from_config(&TestConfig::default()).unwrap();
-        client.config.http_proxy = Some(ProxyRoute {
+        Arc::make_mut(&mut client.config).http_proxy = Some(ProxyRoute {
             scheme: "http".to_string(),
             host: proxy_addr.ip().to_string(),
             port: proxy_addr.port(),
@@ -2578,7 +2611,7 @@ mod tests {
         // the 10 MB default; override the field directly here since the cap
         // is intentionally not yet exposed through TestConfig.
         let mut client = HyperHttpClient::from_config(&TestConfig::default()).unwrap();
-        client.config.max_response_body_size = 1024;
+        Arc::make_mut(&mut client.config).max_response_body_size = 1024;
 
         let resp = client
             .send(HttpRequest {
@@ -2646,7 +2679,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let mut client = HyperHttpClient::from_config(&TestConfig::default()).unwrap();
-        client.config.max_response_body_size = 1024;
+        Arc::make_mut(&mut client.config).max_response_body_size = 1024;
 
         let url = format!("http://127.0.0.1:{}/big", addr.port());
         let req = || HttpRequest {

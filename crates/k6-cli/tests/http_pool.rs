@@ -1,0 +1,252 @@
+//! Exercise the CLI's real coroutine runtimes. Record complete requests by
+//! connection independently of the client's success/failure metrics.
+use std::collections::HashSet;
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::Command;
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
+
+async fn serve(socket: TcpStream) -> Vec<String> {
+    let mut socket = BufReader::new(socket);
+    let mut arrivals = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if socket.read_line(&mut line).await.unwrap() == 0 {
+            return arrivals;
+        }
+        let path = line.split_whitespace().nth(1).unwrap().to_owned();
+        let mut id = None;
+        loop {
+            line.clear();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("x-id")
+            {
+                id = Some(value.trim().to_owned());
+            }
+        }
+        if path == "/write" {
+            // The server accepted the entire POST but lost its response.
+            let mut body = [0; 5];
+            socket.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"write");
+            arrivals.push(path);
+            return arrivals;
+        }
+        arrivals.push(id.unwrap_or_else(|| path.clone()));
+        if path == "/hang" {
+            // Never respond. The VU's shutdown must close the socket.
+            let mut byte = [0];
+            assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+            return arrivals;
+        }
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        if path == "/idle" {
+            sleep(Duration::from_millis(10)).await;
+            return arrivals;
+        }
+    }
+}
+
+async fn run(source: &str, requests: usize, errors: usize) -> Vec<Vec<String>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("test.js");
+    let summary = dir.path().join("summary.json");
+    let addr = listener.local_addr().unwrap();
+    std::fs::write(
+        &script,
+        format!("import http from 'k6/http';\nimport {{sleep}} from 'k6';\nconst base = 'http://{addr}';\n{source}"),
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_k6-rs"));
+    cmd.env("K6RS_HTTP_CLIENT", "hyper")
+        .env("NO_PROXY", "127.0.0.1")
+        .args(["run", "--no-summary", "--summary-export"])
+        .arg(&summary)
+        .arg(&script)
+        .kill_on_drop(true);
+    let mut sockets = JoinSet::new();
+    let mut output = std::pin::pin!(cmd.output());
+    let result = timeout(Duration::from_secs(60), async {
+        loop {
+            tokio::select! {
+                result = &mut output => break result.unwrap(),
+                accepted = listener.accept() => {
+                    sockets.spawn(serve(accepted.unwrap().0));
+                }
+            }
+        }
+    })
+    .await
+    .expect("CLI failed to shut down");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut connections = sockets.join_all().await;
+    connections.sort();
+    let report: Value = serde_json::from_slice(&std::fs::read(summary).unwrap()).unwrap();
+    let metrics = &report["metrics"];
+    assert_eq!(metrics["http_reqs"]["values"]["count"], requests as f64);
+    assert_eq!(
+        metrics["http_req_failed"]["values"]["rate"],
+        errors as f64 / requests as f64
+    );
+    connections
+}
+
+async fn sequential() {
+    let connections = run(
+        r#"
+export const options = { scenarios: {
+    first: { executor: 'per-vu-iterations', vus: 1, iterations: 1 },
+    second: { executor: 'per-vu-iterations', vus: 1, iterations: 1, startTime: '300ms' }
+} };
+export default function() { http.get(base + '/get'); }
+"#,
+        2,
+        0,
+    )
+    .await;
+    assert_eq!(connections, [["/get"], ["/get"]]);
+}
+
+#[tokio::test]
+async fn later_scenario_cannot_borrow_a_finished_runtime_connection() {
+    sequential().await;
+}
+
+#[tokio::test]
+async fn overlapping_scenarios_and_staggered_vus_keep_their_own_connections() {
+    let connections = run(r#"
+export const options = { scenarios: {
+    long: { executor: 'per-vu-iterations', vus: 2, iterations: 1, exec: 'long' },
+    short: { executor: 'per-vu-iterations', vus: 1, iterations: 1, startTime: '100ms', exec: 'short' }
+} };
+export function long() {
+    const url = base + '/long/' + __VU;
+    http.get(url);
+    sleep(0.25 + __VU * 0.1);
+    http.get(url);
+}
+export function short() { http.get(base + '/short'); }
+"#, 5, 0).await;
+    assert_eq!(connections.len(), 3);
+    assert_eq!(connections[2], ["/short"]);
+    assert_ne!(connections[0], connections[1]);
+    for pair in &connections[..2] {
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0], pair[1]);
+    }
+}
+
+#[tokio::test]
+async fn connection_reuse_respects_iteration_and_request_boundaries() {
+    for (option, count) in [
+        ("", 1),
+        ("noVUConnectionReuse: true,", 2),
+        ("noConnectionReuse: true,", 4),
+    ] {
+        let connections = run(
+            &format!(
+                r#"
+export const options = {{ {option} iterations: 2, vus: 1 }};
+export default function() {{ http.get(base + '/a'); http.get(base + '/b'); }}
+"#
+            ),
+            4,
+            0,
+        )
+        .await;
+        assert_eq!(connections.len(), count, "{option}");
+        assert_eq!(connections.iter().map(Vec::len).sum::<usize>(), 4);
+        if count == 2 {
+            assert_eq!(connections, [["/a", "/b"], ["/a", "/b"]]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn shutdown_closes_a_pooled_connection_with_an_inflight_request() {
+    let connections = timeout(
+        Duration::from_secs(5),
+        run(
+            r#"
+export const options = { scenarios: {
+    load: { executor: 'constant-vus', vus: 1, duration: '500ms', gracefulStop: '100ms' }
+} };
+export default function() {
+    http.get(base + '/ready');
+    http.get(base + '/hang');
+}
+"#,
+            1,
+            0,
+        ),
+    )
+    .await
+    .expect("shutdown must precede the HTTP timeout");
+    // Only the completed request produces a sample. Both reached the server.
+    assert_eq!(connections, [["/ready", "/hang"]]);
+}
+
+#[tokio::test]
+async fn replaces_idle_closed_connection_without_replaying_an_ambiguous_post() {
+    let connections = run(
+        r#"
+export const options = { iterations: 1, vus: 1 };
+export default function() {
+    http.get(base + '/idle');
+    sleep(0.15);
+    http.get(base + '/ready');
+    http.post(base + '/write', 'write');
+    http.get(base + '/after');
+}
+"#,
+        4,
+        1,
+    )
+    .await;
+    assert_eq!(
+        connections,
+        [vec!["/after"], vec!["/idle"], vec!["/ready", "/write"]]
+    );
+}
+
+#[tokio::test]
+#[ignore = "issue #20 acceptance run, use --release"]
+async fn pool_acceptance() {
+    for _ in 0..100 {
+        sequential().await;
+    }
+    let connections = run(
+        r#"
+export const options = { scenarios: {
+    load: { executor: 'per-vu-iterations', vus: 16, iterations: 6250 }
+} };
+export default function() {
+    http.get(base + '/get', { headers: { 'X-Id': __VU + '-' + __ITER } });
+}
+"#,
+        100_000,
+        0,
+    )
+    .await;
+    assert_eq!(connections.len(), 16);
+    assert!(connections.iter().all(|c| c.len() == 6250));
+    let ids: HashSet<_> = connections.iter().flatten().collect();
+    assert_eq!(ids.len(), 100_000);
+}

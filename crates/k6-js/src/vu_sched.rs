@@ -407,6 +407,8 @@ async fn drive_vu<C, K>(
     C: HttpClient + 'static,
     K: IterationControl,
 {
+    // Sync, async and batch operations share one client until this VU exits.
+    let client = client.for_vu().map(Arc::new).unwrap_or(client);
     type PendingFut = Pin<Box<dyn std::future::Future<Output = (OpId, OpDone)>>>;
     let mut pending: FuturesUnordered<PendingFut> = FuturesUnordered::new();
     // First resume runs iteration 0 unless control declines it up front.
@@ -528,6 +530,7 @@ async fn drive_vu<C, K>(
             Yield::IterationBoundary => {
                 // Iteration complete + event loop drained — the clean cancel
                 // point (#5 prefers cancelling here over force_unwind).
+                client.on_iteration_end();
                 done_iters += 1;
                 resume = if control.next(done_iters).await {
                     Resume::RunNext

@@ -32,9 +32,19 @@ pub struct RunSummary {
 }
 
 /// Abstraction over HTTP clients for testability.
-///
-/// Production uses reqwest; tests use a mock that returns canned responses.
 pub trait HttpClient: Send + Sync {
+    /// Create a VU-local client for transports whose connections belong to
+    /// the VU's runtime. Returning None keeps the shared client.
+    fn for_vu(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Called after all operations from this iteration have drained.
+    fn on_iteration_end(&self) {}
+
     fn send(&self, req: HttpRequest) -> impl Future<Output = Result<HttpResponse>> + Send;
 }
 

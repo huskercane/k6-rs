@@ -10,7 +10,9 @@ We want engineers to know **how much traffic actually reached their service, wha
 
 On macOS arm64, at 128 virtual users (VUs) making tiny loopback GETs, median peak memory was **72 MiB for k6-rs and 204 MiB for k6**. Across three four-second runs, k6-rs also recorded **63 failed requests** while k6 recorded zero. In a separate 512-VU sleep test the memory advantage reversed. These short tests leave sustained performance and the [eight-hour soak](https://github.com/huskercane/k6-rs/issues/9) open.
 
-**Before using k6-rs as a CI gate**, verify your script against upstream. We reproduced [connection reuse failures](https://github.com/huskercane/k6-rs/issues/20), [incorrect threshold decisions](https://github.com/huskercane/k6-rs/issues/21) and [memory growth with distinct tag values](https://github.com/huskercane/k6-rs/issues/22). Choose an explicit iteration count or duration and pass script variables with `-e`. The default workload can run for ten seconds where k6 runs one iteration.
+Since that baseline, Hyper has moved to per-VU connection pools. The [issue #20 regression tests](TEST_PARITY.md#hyper-connection-reuse) passed 100 staggered scenario runs and 100,000 loopback GETs without missing or duplicate arrivals.
+
+**Before using k6-rs as a CI gate**, verify your script against upstream. We reproduced [incorrect threshold decisions](https://github.com/huskercane/k6-rs/issues/21) and [memory growth with distinct tag values](https://github.com/huskercane/k6-rs/issues/22). Choose an explicit iteration count or duration and pass script variables with `-e`. The default workload can run for ten seconds where k6 runs one iteration.
 
 [Reproduce the comparison](docs/benchmarks/2027-01-01/README.md#reproduce) · [Browse the probes](profiling/baseline/) · [Track compatibility](https://github.com/huskercane/k6-rs/issues/16)
 
@@ -159,7 +161,12 @@ Use `--out json=file.json` for a stream of samples. Check the diagnostics sideca
 **InfluxDB and Prometheus delivery is incomplete.** The CLI accepts these destinations but discards the buffered samples without sending them. See [output delivery](https://github.com/huskercane/k6-rs/issues/24).
 
 ### Networking Options
-`noConnectionReuse`, `insecureSkipTLSVerify`, `tlsVersion`, `maxRedirects`, `userAgent`, `hosts`, `blacklistIPs`, `blockHostnames`, `httpDebug`, `localIPs`, proxy via `HTTP_PROXY`/`HTTPS_PROXY`.
+
+The default Hyper client reuses connections within each VU. `noVUConnectionReuse` closes idle connections after each iteration. `noConnectionReuse` disables reuse even within an iteration. The optional reqwest backend still uses a shared pool and does not implement `noVUConnectionReuse`.
+
+Both clients verify TLS certificates by default. The CLI warns when `insecureSkipTLSVerify` disables verification for a run.
+
+Other settings include `tlsVersion`, `maxRedirects`, `userAgent`, `hosts`, `blacklistIPs`, `blockHostnames`, `httpDebug` and `localIPs`. Set `HTTP_PROXY` or `HTTPS_PROXY` to use a proxy.
 
 ### Other
 - `setup()` / `teardown()` lifecycle with data sharing
@@ -448,7 +455,7 @@ k6-rs run [OPTIONS] <SCRIPT>
 |------|-------|-------------|
 | `--insecure-skip-tls-verify` | | Skip TLS certificate verification |
 | `--no-connection-reuse` | | Disable keep-alive connections |
-| `--no-vu-connection-reuse` | | Accepted, but reuse across iterations was observed |
+| `--no-vu-connection-reuse` | | Close idle Hyper connections between iterations |
 | `--max-redirects` | | Follow at most N redirects |
 | `--user-agent` | | User agent string |
 | `--http-debug` | | Log HTTP requests/responses ("" or "full") |

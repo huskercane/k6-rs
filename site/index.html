@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>k6-rs · Load testing in Rust with k6 JavaScript scripts</title>
+  <meta name="description" content="Try a Rust load testing engine for k6 scripts. Run a local example, check compatibility with Grafana k6 and inspect reproducible HTTP and memory benchmarks.">
+  <link rel="canonical" href="https://huskercane.github.io/k6-rs/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://huskercane.github.io/k6-rs/">
+  <meta property="og:title" content="k6-rs · Load testing in Rust with k6 JavaScript scripts">
+  <meta property="og:description" content="Try a Rust load testing engine for k6 scripts. Run a local example, check compatibility with Grafana k6 and inspect reproducible HTTP and memory benchmarks.">
+  <meta name="theme-color" content="#f7f8f3">
+  <link rel="icon" href="./mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./copy.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="wrap">
+      <a class="brand" href="./" aria-label="k6-rs home"><img src="./mark.svg" width="32" height="32" alt="">k6-rs</a>
+      <nav aria-label="Documentation">
+        <a href="./getting-started/">Get started</a>
+        <a href="./compatibility/">Compatibility</a>
+        <a href="./comparison/">Compare</a>
+        <a href="./benchmarks/">Benchmarks</a>
+        <a href="./soak-testing/">Soak testing</a>
+        <a href="./blog/">Field notes</a>
+      </nav>
+      <a class="github" href="https://github.com/huskercane/k6-rs">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+  <main id="main" class="home">
+    <section class="hero wrap">
+      <div>
+        <p class="eyebrow">k6-rs · Early access</p>
+        <h1>Run k6 scripts <span>with Rust.</span></h1>
+        <p class="lead">k6-rs runs JavaScript load tests on QuickJS. Start with six offline checks, then test your HTTP service. Support for the k6 API is partial.</p>
+        <div class="actions">
+          <a class="button" href="getting-started/">Run the demo <span aria-hidden="true">→</span></a>
+          <a href="compatibility/">Check compatibility</a>
+        </div>
+      </div>
+      <figure class="terminal">
+        <div class="bar"><span class="dots"></span><span>Offline demo / 01</span></div>
+        <div class="report">
+          <p><span class="prompt" aria-hidden="true">$</span>k6-rs run quickstart.js</p>
+          <div class="timeline" aria-hidden="true">
+            <span>VU A</span><div class="track"><i>✓</i><i>✓</i><i>✓</i></div>
+            <span>VU B</span><div class="track"><i>✓</i><i>✓</i><i>✓</i></div>
+          </div>
+          <p class="output">virtual users<span class="stat">2</span></p>
+          <p class="output">iterations<span class="stat">6</span></p>
+          <p class="output">cart total checks<span class="stat">6 / 6</span></p>
+        </div>
+        <figcaption>Example run · No network <a href="getting-started/#script">View script →</a></figcaption>
+      </figure>
+    </section>
+    <section class="directory wrap">
+      <p class="eyebrow">Documentation</p>
+      <h2>Choose your first test</h2>
+      <div class="links">
+        <a href="getting-started/"><span class="number">01 <span aria-hidden="true">↗</span></span>
+          <h3>Run a local check</h3><p>Install the CLI, validate a cart total and make a request to localhost.</p></a>
+        <a href="compatibility/"><span class="number">02 <span aria-hidden="true">↗</span></span>
+          <h3>Port a k6 script</h3><p>Check executors, HTTP behavior, metrics and known differences.</p></a>
+        <a href="comparison/"><span class="number">03 <span aria-hidden="true">↗</span></span>
+          <h3>Compare with Grafana k6</h3><p>Run both engines against the same input and compare results.</p></a>
+        <a href="benchmarks/"><span class="number">04 <span aria-hidden="true">↗</span></span>
+          <h3>Inspect the benchmarks</h3><p>See the measurements, failed requests, test setup and raw data.</p></a>
+        <a href="soak-testing/"><span class="number">05 <span aria-hidden="true">↗</span></span>
+          <h3>Plan a soak test</h3><p>Control the workload and track memory over a longer run.</p></a>
+        <a href="blog/"><span class="number">06 <span aria-hidden="true">↗</span></span>
+          <h3>Read the field notes</h3><p>Follow the investigation into missing requests and connection reuse.</p></a>
+      </div>
+    </section>
+    <section class="evidence wrap">
+      <div>
+        <p class="eyebrow">Measured on loopback</p>
+        <h2>Memory use depends on what you run.</h2>
+        <p>In short HTTP trials, k6-rs used less memory than Grafana k6. With 512 virtual users sleeping, that result reversed. The Rust engine also recorded 63 failures across the three 128-user HTTP runs.</p>
+        <a href="benchmarks/">See how we measured it →</a>
+      </div>
+      <figure class="chart">
+          <h3>Peak memory by workload</h3>
+          <h4>128 VUs · HTTP GETs</h4>
+          <div class="series">k6-rs<i style="--size:35.41%"></i><span>72.3 MiB</span></div>
+          <div class="series">Grafana k6<i style="--size:100%"></i><span>204.2 MiB</span></div>
+          <h4>512 VUs · Sleep only</h4>
+          <div class="series">k6-rs<i style="--size:92.70%"></i><span>189.3 MiB</span></div>
+          <div class="series">Grafana k6<i style="--size:48.43%"></i><span>98.9 MiB</span></div>
+          <figcaption>Median peak RSS across three trials per workload. Both charts use the same scale. macOS arm64, January 2027.</figcaption>
+        </figure>
+    </section>
+    <section class="feedback">
+      <div class="wrap">
+        <p class="eyebrow">Help shape k6-rs</p>
+        <h2>What happened with your script?</h2>
+        <p>Share a small example, both engine versions and the first difference you noticed. Remove credentials and private URLs before posting.</p>
+        <a href="https://github.com/huskercane/k6-rs/issues/new/choose">Send feedback on GitHub ↗</a>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap">
+      <p><strong>k6-rs</strong> · An independent Rust project with partial k6 support.</p>
+      <a href="https://github.com/huskercane/k6-rs/issues/new/choose">Give feedback</a>
+      <a href="https://github.com/huskercane/k6-rs/discussions">Discussions</a>
+      <a href="https://github.com/huskercane/k6-rs/releases">Releases</a>
+    </div>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Why 100 GETs opened 100 sockets in my Rust k6 runner | k6-rs</title>
+  <meta name="description" content="What we learned comparing k6-rs with Grafana k6 on loopback, where HTTP pooling failed, and how to run the same tests.">
+  <link rel="canonical" href="https://huskercane.github.io/k6-rs/blog/">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://huskercane.github.io/k6-rs/blog/">
+  <meta property="og:title" content="Why 100 GETs opened 100 sockets in my Rust k6 runner | k6-rs">
+  <meta property="og:description" content="What we learned comparing k6-rs with Grafana k6 on loopback, where HTTP pooling failed, and how to run the same tests.">
+  <meta name="theme-color" content="#f7f8f3">
+  <link rel="icon" href="../mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../style.css">
+  <script src="../copy.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="wrap">
+      <a class="brand" href="../" aria-label="k6-rs home"><img src="../mark.svg" width="32" height="32" alt="">k6-rs</a>
+      <nav aria-label="Documentation">
+        <a href="../getting-started/">Get started</a>
+        <a href="../compatibility/">Compatibility</a>
+        <a href="../comparison/">Compare</a>
+        <a href="../benchmarks/">Benchmarks</a>
+        <a href="../soak-testing/">Soak testing</a>
+        <a href="../blog/" aria-current="page">Field notes</a>
+      </nav>
+      <a class="github" href="https://github.com/huskercane/k6-rs">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+  <main id="main" class="story">
+    <article class="prose">
+      <p class="eyebrow">Field notes · 1 January 2027</p>
+      <h1>Why 100 GETs opened 100 sockets in my Rust k6 runner</h1>
+      <p class="lead">One virtual user visited five hosts, in the same order, twenty times. Every request succeeded. Then I counted the connections. Grafana k6 opened five. My Rust implementation opened a hundred.</p>
+      <p>I’m building <a href="../">k6-rs</a>, an independent load tester that runs a subset of k6 JavaScript scripts using QuickJS, Tokio and Hyper. I wanted to see what it would cost to keep a lot of virtual users (VUs) alive during a long test. A much smaller experiment changed how I measure that cost.</p>
+      <h2>What did the server actually receive?</h2>
+      <p>My <a href="../benchmarks/">first benchmarks</a> had a tempting number. With 128 VUs making small HTTP requests, the Rust process peaked at a median 72.3 MiB, compared with 204.2 MiB for Grafana k6. Change the workload to 512 users doing nothing but sleeping and the order flipped. The Rust process used 189.3 MiB and k6 used 98.9 MiB.</p>
+      <p>Then there were the errors. In one fixed run, k6-rs recorded 2,400 attempts and 28 failures. Subtract those numbers and you get 2,372. The server counted <strong>2,395</strong> requests. A client can fail after the server has already received the request. If that request placed an order, retrying it could place a second one.</p>
+      <p>So I put a counter at each end. The client counted logical requests and failures. The loopback server counted accepted TCP connections and complete requests. For the long acceptance test, I also sent a unique ID with each request so a duplicate couldn’t disguise a missing one.</p>
+      <h2>Two GETs were enough to break the pool</h2>
+      <p>The smallest <a href="https://github.com/huskercane/k6-rs/issues/20">reproduction</a> ran two scenarios 300 milliseconds apart. Each had one user and one GET. The first finished successfully. The second borrowed a pooled sender whose connection driver had stopped with the first runtime. Only one GET reached the server.</p>
+      <p>In <a href="https://github.com/huskercane/k6-rs/pull/27">PR #27</a> I moved the pool into each VU. A user can reuse its own sockets across iterations and drops them when it finishes. If the server answers before a large upload finishes, the next request can skip the busy connection. If a reused connection dies, the client can try once on a fresh one for an idempotent request or one Hyper knows it never sent. A dispatched POST with a lost response stays failed.</p>
+      <p>That left a resource question. A thousand VUs keeping fifty idle connections each could hold fifty thousand sockets. I chose a cap of two per route and four per VU. Review caught the cost of that choice.</p>
+      <h2>Four slots, five hosts</h2>
+      <p>Imagine the pool after the first four GETs. It holds A, B, C and D. The GET to E evicts A. The next iteration starts at A, which evicts B. By the time the script reaches B, that connection is gone too. Every single lookup misses.</p>
+      <pre><code>import http from 'k6/http';
+
+export const options = { vus: 1, iterations: 20 };
+
+export default function () {
+  for (const name of ['a', 'b', 'c', 'd', 'e']) {
+    http.get('http://' + name + '.test:8080/');
+  }
+}</code></pre>
+      <p>That’s the shape of the script. The runnable probe below maps all five names to the same loopback server and picks an available port. The hostname stays part of the route key. That matters for HTTPS, where two names pointing to one address still need separate certificate checks.</p>
+      <p>I changed the idle limits to follow the script’s <a href="https://grafana.com/docs/k6/latest/using-k6/k6-options/reference/">batch options</a>. By default, a VU can now retain six connections to one route and twenty in total. It still evicts the oldest idle connection at the limit and closes idle sockets after 30 seconds.</p>
+      <table>
+        <caption>TCP connections accepted by the server in one comparison, 20 iterations per user</caption>
+        <thead><tr><th scope="col">Workload</th><th scope="col">Before</th><th scope="col">After</th><th scope="col">k6</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">1 VU, 5 hosts</th><td>100</td><td>5</td><td>5</td></tr>
+          <tr><th scope="row">10 VUs, batches of 6</th><td>783</td><td>60</td><td>60</td></tr>
+          <tr><th scope="row">50 VUs, batches of 6</th><td>4,072</td><td>300</td><td>300</td></tr>
+        </tbody>
+      </table>
+      <p>Each engine delivered all 100, 1,200 and 6,000 GETs in those three workloads. I used release builds of <a href="https://github.com/huskercane/k6-rs/commit/cc86aad">cc86aad</a> and <a href="https://github.com/huskercane/k6-rs/commit/be07814">be07814</a> alongside Grafana k6 v2.4.0 on macOS arm64. The Node.js HTTP/1.1 server waited 1 ms before responding. Two earlier runs with simultaneous starts saw connection resets in k6 at 50 VUs, so I spaced VU starts 2 ms apart for all three binaries. This measures connection reuse on one machine. It says little about throughput on a real network.</p>
+      <h2>Same socket count, different load</h2>
+      <p>I asked the server to wait 20 ms and ran ten batches of six GETs with one VU. Grafana k6 reached six requests in flight and finished a batch in a median 22 ms. The revised k6-rs reached two and took 66.5 ms. That’s roughly three waves of work. An API that struggles with six simultaneous requests might look healthy when it gets two at a time.</p>
+      <p>That gap is still open in <a href="https://github.com/huskercane/k6-rs/issues/28">issue #28</a>. The next place to look is the request budget shared by the scheduler. A pool can keep six sockets available and still have only two requests running.</p>
+      <h2>Run the comparison</h2>
+      <p>With Rust via rustup, a C toolchain, Node.js 20+ and Grafana k6 installed, run these commands in a clean directory. They pin the revision measured above. The Homebrew v0.5.0 release predates this work.</p>
+      <pre><code>git clone https://github.com/huskercane/k6-rs.git
+cd k6-rs
+git switch --detach be07814b856079ffe6c32fd68fcfb314369ad87c
+cargo build --locked --release -p k6-rs
+node profiling/baseline/pool.cjs</code></pre>
+      <p>The <a href="https://github.com/huskercane/k6-rs/blob/be07814/profiling/baseline/pool.cjs">probe</a> prints one JSON line per workload and binary. Check <code>requests</code> for arrivals, <code>sockets</code> for connections and <code>peak</code> for simultaneous requests. The delayed case also reports <code>medianMs</code>. I’ll keep those measurements together in future benchmarks.</p>
+      <p>If you use k6, I’d like to try a small version of your workload. A script that passes every check but generates a different pattern of traffic is especially useful. Please remove credentials, private URLs and customer data. Include both versions and whatever your server counted.</p>
+      <p class="next"><a href="https://github.com/huskercane/k6-rs/issues/new/choose">Share a reproduction →</a> · <a href="https://github.com/huskercane/k6-rs/discussions">Discuss the measurements</a></p>
+    </article>
+  </main>
+  <footer>
+    <div class="wrap">
+      <p><strong>k6-rs</strong> · An independent Rust project with partial k6 support.</p>
+      <a href="https://github.com/huskercane/k6-rs/issues/new/choose">Give feedback</a>
+      <a href="https://github.com/huskercane/k6-rs/discussions">Discussions</a>
+      <a href="https://github.com/huskercane/k6-rs/releases">Releases</a>
+    </div>
+  </footer>
+</body>
+</html>

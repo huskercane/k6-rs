@@ -1,0 +1,863 @@
+{
+  "overall_status": "FAIL",
+  "scripts": [
+    {
+      "name": "01_http_get",
+      "status": "PASS",
+      "reliability": {
+        "upstream": {
+          "capacity": 0,
+          "peak_occupancy": 0,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        },
+        "k6rs": {
+          "capacity": 1048576,
+          "peak_occupancy": 10,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        }
+      },
+      "findings": []
+    },
+    {
+      "name": "02_threshold_p99",
+      "status": "FAIL",
+      "reliability": {
+        "upstream": {
+          "capacity": 0,
+          "peak_occupancy": 0,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        },
+        "k6rs": {
+          "capacity": 1048576,
+          "peak_occupancy": 11,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        }
+      },
+      "findings": [
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "avg: 0.005990000000000002 vs 0.00001625 (Δ=99.729%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "med: 0.002 vs 0.001 (Δ=50.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "p90: 0.003 vs 0.001 (Δ=66.667%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "p95: 0.003 vs 0.001 (Δ=66.667%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "p99: 0.006759999999999669 vs 0.001 (Δ=85.207%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "med: 0 vs 0.28 (Δ=100.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "p90: 0 vs 0.28 (Δ=100.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "p95: 0 vs 0.28 (Δ=100.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "p99: 0.0027599999999997574 vs 0.28 (Δ=99.014%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_duration",
+          "detail": "p99: 0.42999999999999966 vs 0.284 (Δ=33.953%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_duration{expected_response:true}",
+          "detail": "p99: 0.42999999999999966 vs 0.284 (Δ=33.953%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "avg: 0.028229999999999977 vs 0.0029162699999999973 (Δ=89.670%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "med: 0.021 vs 0.002 (Δ=90.476%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "p90: 0.028200000000000006 vs 0.003 (Δ=89.362%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "p95: 0.038049999999999994 vs 0.003 (Δ=92.116%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "p99: 0.2191799999999999 vs 0.007 (Δ=96.806%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "avg: 0.009410000000000009 vs 0.016768770000000002 (Δ=43.884%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "med: 0.009 vs 0.015 (Δ=40.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "p90: 0.009 vs 0.018 (Δ=50.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "p95: 0.01 vs 0.023 (Δ=56.522%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "iteration_duration",
+          "detail": "p99: 1.00887583 vs 0.362 (Δ=64.118%, allowed 30.0%)"
+        }
+      ]
+    },
+    {
+      "name": "03_checks_named",
+      "status": "FAIL",
+      "reliability": {
+        "upstream": {
+          "capacity": 0,
+          "peak_occupancy": 0,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        },
+        "k6rs": {
+          "capacity": 1048576,
+          "peak_occupancy": 12,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        }
+      },
+      "findings": [
+        {
+          "kind": "drift",
+          "selector": "data_received",
+          "detail": "rate: 583519.1422743014 vs 291016.0643706714 (Δ=50.127%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "data_sent",
+          "detail": "rate: 351060.296978035 vs 163252.9141591571 (Δ=53.497%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "avg: 0.01236999999999997 vs 0.00014417 (Δ=98.835%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "med: 0.002 vs 0.014 (Δ=85.714%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "p90: 0.003 vs 0.014 (Δ=78.571%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "p95: 0.003 vs 0.014 (Δ=78.571%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "med: 0 vs 0.325 (Δ=100.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "p90: 0 vs 0.325 (Δ=100.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "p95: 0 vs 0.325 (Δ=100.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_duration",
+          "detail": "p95: 0.14214999999999997 vs 0.217 (Δ=34.493%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_duration{expected_response:true}",
+          "detail": "p95: 0.14214999999999997 vs 0.217 (Δ=34.493%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "avg: 0.022789999999999977 vs 0.003297939999999998 (Δ=85.529%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "med: 0.021 vs 0.003 (Δ=85.714%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "p90: 0.026 vs 0.003 (Δ=88.462%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "p95: 0.029049999999999996 vs 0.003 (Δ=89.673%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "avg: 0.008970000000000006 vs 0.02169747 (Δ=58.659%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "med: 0.009 vs 0.019 (Δ=52.632%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "p90: 0.01 vs 0.027 (Δ=62.963%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "p95: 0.010049999999999996 vs 0.031 (Δ=67.581%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_waiting",
+          "detail": "p95: 0.10405 vs 0.18 (Δ=42.194%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_reqs",
+          "detail": "rate: 4744.058067270743 vs 2365.98426317619 (Δ=50.127%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "iteration_duration",
+          "detail": "avg: 0.20280583000000005 vs 0.3002999999999999 (Δ=32.466%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "iteration_duration",
+          "detail": "p95: 0.2262749999999999 vs 0.385 (Δ=41.227%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "iterations",
+          "detail": "rate: 4744.058067270743 vs 2365.98426317619 (Δ=50.127%, allowed 50.0%)"
+        }
+      ]
+    },
+    {
+      "name": "04_groups_nested",
+      "status": "FAIL",
+      "reliability": {
+        "upstream": {
+          "capacity": 0,
+          "peak_occupancy": 0,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        },
+        "k6rs": {
+          "capacity": 1048576,
+          "peak_occupancy": 11,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        }
+      },
+      "findings": [
+        {
+          "kind": "drift",
+          "selector": "group_duration",
+          "detail": "med: 0.16722900000000002 vs 1 (Δ=83.277%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "group_duration",
+          "detail": "p90: 0.3713672 vs 1 (Δ=62.863%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "group_duration",
+          "detail": "p95: 0.39225385 vs 1 (Δ=60.775%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "avg: 0.004825000000000002 vs 0.00000604 (Δ=99.875%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "med: 0.002 vs 0.001 (Δ=50.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "p90: 0.003 vs 0.001 (Δ=66.667%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "p95: 0.003 vs 0.001 (Δ=66.667%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "med: 0 vs 0.301 (Δ=100.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "p90: 0 vs 0.301 (Δ=100.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "p95: 0 vs 0.301 (Δ=100.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_duration",
+          "detail": "p95: 0.15214999999999998 vs 0.315 (Δ=51.698%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_duration{expected_response:true}",
+          "detail": "p95: 0.15214999999999998 vs 0.315 (Δ=51.698%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "avg: 0.02300999999999998 vs 0.003406854999999996 (Δ=85.194%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "med: 0.021 vs 0.002 (Δ=90.476%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "p90: 0.032 vs 0.004 (Δ=87.500%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "p95: 0.039 vs 0.005 (Δ=87.179%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "avg: 0.008699999999999986 vs 0.020754950000000025 (Δ=58.082%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "med: 0.009 vs 0.017 (Δ=47.059%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "p90: 0.01 vs 0.026 (Δ=61.538%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "p95: 0.012 vs 0.033 (Δ=63.636%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_waiting",
+          "detail": "p95: 0.115 vs 0.24 (Δ=52.083%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "iteration_duration",
+          "detail": "p95: 0.44819374999999995 vs 0.796 (Δ=43.694%, allowed 30.0%)"
+        }
+      ]
+    },
+    {
+      "name": "05_full_tag_submetric",
+      "status": "FAIL",
+      "reliability": {
+        "upstream": {
+          "capacity": 0,
+          "peak_occupancy": 0,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        },
+        "k6rs": {
+          "capacity": 1048576,
+          "peak_occupancy": 10,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        }
+      },
+      "findings": [
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "avg: 0.006980000000000002 vs 0.00003167 (Δ=99.546%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "med: 0.002 vs 0.003 (Δ=33.333%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "avg: 0.00302 vs 0.018638750000000003 (Δ=83.797%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "med: 0 vs 1.863 (Δ=100.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "p90: 0 vs 1.863 (Δ=100.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "p95: 0 vs 1.863 (Δ=100.000%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "avg: 0.02432999999999998 vs 0.002841269999999998 (Δ=88.322%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "med: 0.022 vs 0.002 (Δ=90.909%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "p90: 0.027200000000000005 vs 0.003 (Δ=88.971%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "p95: 0.036099999999999986 vs 0.003 (Δ=91.690%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "avg: 0.011310000000000002 vs 0.018158720000000007 (Δ=37.716%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "med: 0.009 vs 0.016 (Δ=43.750%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "p90: 0.01 vs 0.021 (Δ=52.381%, allowed 30.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "p95: 0.01 vs 0.025 (Δ=60.000%, allowed 30.0%)"
+        }
+      ]
+    },
+    {
+      "name": "06_threshold_abort",
+      "status": "FAIL",
+      "reliability": {
+        "upstream": {
+          "capacity": 0,
+          "peak_occupancy": 0,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        },
+        "k6rs": {
+          "capacity": 1048576,
+          "peak_occupancy": 1157,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        }
+      },
+      "findings": [
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "avg: 0.0008403787502661283 vs 0.0000000242299794661191 (Δ=99.997%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "med: 0.001 vs 0 (Δ=100.000%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "p90: 0.001 vs 0 (Δ=100.000%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "p95: 0.002 vs 0 (Δ=100.000%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "med: 0 vs 0.227 (Δ=100.000%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "p90: 0 vs 0.227 (Δ=100.000%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "p95: 0 vs 0.227 (Δ=100.000%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "avg: 0.008632952691679543 vs 0.0008051443189596116 (Δ=90.674%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "med: 0.006 vs 0.001 (Δ=83.333%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "p90: 0.01 vs 0.001 (Δ=90.000%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "p95: 0.016 vs 0.001 (Δ=93.750%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "avg: 0.002413469040357622 vs 0.006262706810403879 (Δ=61.463%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "med: 0.002 vs 0.005 (Δ=60.000%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "p90: 0.002 vs 0.009 (Δ=77.778%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "p95: 0.004 vs 0.01 (Δ=60.000%, allowed 50.0%)"
+        }
+      ]
+    },
+    {
+      "name": "07_json_sink_stream",
+      "status": "FAIL",
+      "reliability": {
+        "upstream": {
+          "capacity": 0,
+          "peak_occupancy": 0,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        },
+        "k6rs": {
+          "capacity": 1048576,
+          "peak_occupancy": 12,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        }
+      },
+      "findings": [
+        {
+          "kind": "drift",
+          "selector": "data_received",
+          "detail": "rate: 715532.2862129145 vs 162046.45437088032 (Δ=77.353%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "data_sent",
+          "detail": "rate: 430482.8388598022 vs 90904.10854951823 (Δ=78.883%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "avg: 0.0273 vs 0.0000875 (Δ=99.679%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "med: 0.001 vs 0 (Δ=100.000%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "p90: 0.028300000000000054 vs 0 (Δ=100.000%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_blocked",
+          "detail": "p95: 0.1466499999999999 vs 0 (Δ=100.000%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "med: 0 vs 0.29 (Δ=100.000%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "p90: 0.02170000000000004 vs 0.29 (Δ=92.517%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_connecting",
+          "detail": "p95: 0.11934999999999991 vs 0.29 (Δ=58.845%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "avg: 0.03660000000000001 vs 0.0012583000000000002 (Δ=96.562%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "med: 0.0105 vs 0.001 (Δ=90.476%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "p90: 0.03890000000000005 vs 0.003 (Δ=92.288%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_receiving",
+          "detail": "p95: 0.1599499999999999 vs 0.003 (Δ=98.124%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "avg: 0.005 vs 0.0120791 (Δ=58.606%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "med: 0.0035 vs 0.01 (Δ=65.000%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_sending",
+          "detail": "p95: 0.012699999999999994 vs 0.029 (Δ=56.207%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_waiting",
+          "detail": "avg: 0.06890000000000002 vs 0.14212090000000002 (Δ=51.520%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_req_waiting",
+          "detail": "med: 0.061 vs 0.136 (Δ=55.147%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "http_reqs",
+          "detail": "rate: 5817.335660267598 vs 1317.4508485437425 (Δ=77.353%, allowed 50.0%)"
+        },
+        {
+          "kind": "drift",
+          "selector": "iterations",
+          "detail": "rate: 5817.335660267598 vs 1317.4508485437425 (Δ=77.353%, allowed 50.0%)"
+        }
+      ]
+    },
+    {
+      "name": "08_exec_shared_iterations",
+      "status": "PASS",
+      "reliability": {
+        "upstream": {
+          "capacity": 0,
+          "peak_occupancy": 0,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        },
+        "k6rs": {
+          "capacity": 1048576,
+          "peak_occupancy": 27,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        }
+      },
+      "findings": []
+    },
+    {
+      "name": "09_exec_per_vu_iterations",
+      "status": "FAIL",
+      "reliability": {
+        "upstream": {
+          "capacity": 0,
+          "peak_occupancy": 0,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        },
+        "k6rs": {
+          "capacity": 1048576,
+          "peak_occupancy": 25,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        }
+      },
+      "findings": [
+        {
+          "kind": "drift",
+          "selector": "data_sent",
+          "detail": "count: 3700 vs 3312 (Δ=10.486%, allowed 10.0%)"
+        }
+      ]
+    },
+    {
+      "name": "10_exec_constant_arrival_rate",
+      "status": "PASS",
+      "reliability": {
+        "upstream": {
+          "capacity": 0,
+          "peak_occupancy": 0,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        },
+        "k6rs": {
+          "capacity": 1048576,
+          "peak_occupancy": 12,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        }
+      },
+      "findings": []
+    },
+    {
+      "name": "11_exec_constant_vus",
+      "status": "PASS",
+      "reliability": {
+        "upstream": {
+          "capacity": 0,
+          "peak_occupancy": 0,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        },
+        "k6rs": {
+          "capacity": 1048576,
+          "peak_occupancy": 43,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        }
+      },
+      "findings": []
+    },
+    {
+      "name": "12_exec_ramping_vus",
+      "status": "PASS",
+      "reliability": {
+        "upstream": {
+          "capacity": 0,
+          "peak_occupancy": 0,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        },
+        "k6rs": {
+          "capacity": 1048576,
+          "peak_occupancy": 21,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        }
+      },
+      "findings": []
+    },
+    {
+      "name": "13_exec_ramping_arrival_rate",
+      "status": "PASS",
+      "reliability": {
+        "upstream": {
+          "capacity": 0,
+          "peak_occupancy": 0,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        },
+        "k6rs": {
+          "capacity": 1048576,
+          "peak_occupancy": 12,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        }
+      },
+      "findings": []
+    },
+    {
+      "name": "14_concurrent_scenarios",
+      "status": "PASS",
+      "reliability": {
+        "upstream": {
+          "capacity": 0,
+          "peak_occupancy": 0,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        },
+        "k6rs": {
+          "capacity": 1048576,
+          "peak_occupancy": 10,
+          "drops_total": 0,
+          "drops_per_metric": {}
+        }
+      },
+      "findings": []
+    }
+  ]
+}

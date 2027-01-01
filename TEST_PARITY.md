@@ -6,7 +6,7 @@ subsystem k6-rs actually implements. We get there **conformance-scenario
 first** (black-box behavioral diff against a real upstream `k6` binary) and
 back-fill Rust unit tests for edge cases the harness can't observe.
 
-Snapshot date: 2026-07-09.
+Historical inventory from July 2026. For the January 2027 comparison with k6 v2.4.0, see the [measured results and reproducible probes](docs/benchmarks/2027-01-01/README.md). CI still pins v2.0.0.
 
 ## Current Counts
 

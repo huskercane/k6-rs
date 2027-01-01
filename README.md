@@ -4,6 +4,16 @@ A Rust load testing tool with partial k6 compatibility, designed for long-durati
 
 Existing k6 scripts may need changes. See [Compatibility status](#compatibility-status) for current runtime limitations.
 
+## What we measured
+
+We want engineers to know **how much traffic actually reached their service, what the load generator cost, and whether to trust the verdict**. Our first [public baseline](docs/benchmarks/2027-01-01/README.md) compares k6-rs with Grafana k6 v2.4.0 and includes the scripts, results and next steps.
+
+On macOS arm64, at 128 virtual users (VUs) making tiny loopback GETs, median peak memory was **72 MiB for k6-rs and 204 MiB for k6**. Across three four-second runs, k6-rs also recorded **63 failed requests** while k6 recorded zero. In a separate 512-VU sleep test the memory advantage reversed. These short tests leave sustained performance and the [eight-hour soak](https://github.com/huskercane/k6-rs/issues/9) open.
+
+**Before using k6-rs as a CI gate**, verify your script against upstream. We reproduced [connection reuse failures](https://github.com/huskercane/k6-rs/issues/20), [incorrect threshold decisions](https://github.com/huskercane/k6-rs/issues/21) and [memory growth with distinct tag values](https://github.com/huskercane/k6-rs/issues/22). Choose an explicit iteration count or duration and pass script variables with `-e`. The default workload can run for ten seconds where k6 runs one iteration.
+
+[Reproduce the comparison](docs/benchmarks/2027-01-01/README.md#reproduce) · [Browse the probes](profiling/baseline/) · [Track compatibility](https://github.com/huskercane/k6-rs/issues/16)
+
 ## Why k6-rs?
 
 [k6](https://github.com/grafana/k6) provides the scripting model that k6-rs aims to support. Long soak tests need explicit resource limits, especially when the target slows down and requests remain in flight longer.
@@ -24,7 +34,7 @@ These limits do not guarantee a fixed process memory footprint or prevent every 
 - **Execution:** coroutines multiplexed across Tokio loop threads.
 - **HTTP:** Hyper + rustls by default. Set `K6RS_HTTP_CLIENT=reqwest` to use the fallback client.
 - **Script analysis:** static lint warns about potentially unbounded globals (`Set`, `Map`, growing arrays).
-- **DuckDB output:** `--out duckdb=file.duckdb` for post-run SQL analysis.
+- **DuckDB analysis:** `--out duckdb=file.duckdb` writes CSV and a SQL loader for offline analysis.
 
 ## Compatibility Status
 
@@ -134,27 +144,31 @@ export default function () {
 Run it with `cargo run --release -p k6-rs -- run ramp.js`. The stages control VUs automatically during a single run; this example does not provide external runtime control. There is no v2.0.0-compatible REST scaling example because that capability was removed upstream.
 
 ### Protocols
-- **HTTP** -- all methods, `batch()`, `asyncRequest()`, `expectedStatuses()`, CookieJar, cookies param, timeout, `.json()` with dotpath
+- **HTTP** -- GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, `batch()`, `asyncRequest()`, `expectedStatuses()`, CookieJar, cookies param, timeout, `.json()` with dotpath
 - **WebSocket** (`k6/ws`) -- `connect()`, Socket with `send`/`close`/`ping`/`on`, interval/timeout timers
 - **gRPC** (`k6/net/grpc`) -- `Client` with `connect`/`invoke`/`close`, status codes
 
+Unsupported methods can be sent as GET, and redirect hops can be undercounted. See [HTTP fidelity](https://github.com/huskercane/k6-rs/issues/23).
+
 ### Modules
-Module implementations include `k6/http`, `k6/ws`, `k6/net/grpc`, `k6/metrics`, `k6/crypto`, `k6/encoding`, `k6/execution`, `k6/timers`, `k6/html`, `k6/webcrypto`, `k6/experimental/csv`, `k6/experimental/fs`, `k6/experimental/streams`, and `k6/secrets`. Coverage varies by module; this list is not a claim of complete API parity.
+Module implementations include `k6/http`, `k6/ws`, `k6/net/grpc`, `k6/metrics`, `k6/crypto`, `k6/encoding`, `k6/execution`, `k6/html`, `k6/webcrypto`, `k6/experimental/csv`, `k6/experimental/fs`, `k6/experimental/streams`, and `k6/secrets`. Coverage varies by module; this list is not a claim of complete API parity.
 
 ### Output Plugins
-`--out json=file.json`, `--out csv=file.csv`, `--out influxdb=http://host:8086/db`, `--out prometheus=http://host:9090/api/v1/write`, `--out duckdb=file.duckdb`. Multiple outputs can be used simultaneously.
+Use `--out json=file.json` for a stream of samples. Check the diagnostics sidecar for dropped samples. CSV output records snapshots at scenario completion. The DuckDB option writes a CSV and a SQL loader.
+
+**InfluxDB and Prometheus delivery is incomplete.** The CLI accepts these destinations but discards the buffered samples without sending them. See [output delivery](https://github.com/huskercane/k6-rs/issues/24).
 
 ### Networking Options
-`noConnectionReuse`, `insecureSkipTLSVerify`, `tlsVersion`, `maxRedirects`, `userAgent`, `hosts`, `blacklistIPs`, `blockHostnames`, `httpDebug`, `localIPs`, `rps` (global rate limit), proxy via `HTTP_PROXY`/`HTTPS_PROXY`.
+`noConnectionReuse`, `insecureSkipTLSVerify`, `tlsVersion`, `maxRedirects`, `userAgent`, `hosts`, `blacklistIPs`, `blockHostnames`, `httpDebug`, `localIPs`, proxy via `HTTP_PROXY`/`HTTPS_PROXY`.
 
 ### Other
 - `setup()` / `teardown()` lifecycle with data sharing
 - `handleSummary(data)` for custom summary output
 - Custom metrics: `Trend`, `Counter`, `Rate`, `Gauge`
-- Thresholds with tag filtering (`http_req_duration{scenario:login}`)
+- Thresholds with partial tag support. Verify scenario and custom metric selectors.
 - `check()` and `group()`
-- `open()`, `fail()`, `randomSeed()`
-- ES module imports (relative `./` paths)
+- `fail()`, `randomSeed()`
+- Relative imports via source inlining, with limitations on aliases and module scope
 - Extension system via `k6/x/` (loads from `extensions/` directory)
 - Ctrl+C graceful shutdown
 
@@ -239,7 +253,7 @@ export default function () {
 ```
 
 Start the zero-latency target server (port 8877 by default; pass a port as
-the first argument and point `K6_TEST_URL` at it to override):
+the first argument and pass `-e K6_TEST_URL=http://127.0.0.1:PORT` to the runner):
 
 ```bash
 cargo run --release -p k6-conformance --bin profiling_server &
@@ -388,10 +402,10 @@ export function dashboardScenario() {
 }
 ```
 
-Run it with output to InfluxDB for Grafana dashboards:
+To capture the final summary, run the script with `--summary-export`. Size disk space separately if streaming individual samples.
 
 ```bash
-k6-rs run soak_test.js --out influxdb=http://localhost:8086/k6results
+k6-rs run soak_test.js --summary-export summary.json
 ```
 
 Each arrival-rate scenario has a bounded VU pool. When that pool is exhausted, new iterations are dropped and counted in `dropped_iterations`. Measure memory usage with your actual script and response sizes before choosing VU limits for a long run; this example is not a benchmark or a guarantee of memory usage.
@@ -425,8 +439,8 @@ k6-rs run [OPTIONS] <SCRIPT>
 ### Output
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--out` | `-o` | Output plugin (repeatable): `json=`, `csv=`, `influxdb=`, `prometheus=`, `duckdb=` |
-| `--influxdb` | | Shorthand for `--out influxdb=URL` |
+| `--out` | `-o` | File outputs (repeatable) include `json=`, `csv=` and `duckdb=` |
+| `--influxdb` | | Accepted, but does not deliver metrics |
 | `--summary-export` | | Export end-of-test summary as JSON |
 
 ### HTTP & Networking
@@ -434,12 +448,12 @@ k6-rs run [OPTIONS] <SCRIPT>
 |------|-------|-------------|
 | `--insecure-skip-tls-verify` | | Skip TLS certificate verification |
 | `--no-connection-reuse` | | Disable keep-alive connections |
-| `--no-vu-connection-reuse` | | Don't reuse connections between iterations |
+| `--no-vu-connection-reuse` | | Accepted, but reuse across iterations was observed |
 | `--max-redirects` | | Follow at most N redirects |
 | `--user-agent` | | User agent string |
 | `--http-debug` | | Log HTTP requests/responses ("" or "full") |
-| `--rps` | | Global rate limit (requests/sec, 0=unlimited) |
-| `--throw` | `-w` | Treat HTTP errors as exceptions |
+| `--rps` | | Accepted, but the request limit is not enforced |
+| `--throw` | `-w` | Incomplete runtime support for HTTP exceptions |
 | `--discard-response-bodies` | | Don't save HTTP response bodies |
 | `--blacklist-ip` | | Block IP ranges, CIDR (repeatable) |
 | `--block-hostnames` | | Block hostnames, wildcards (repeatable) |
@@ -461,7 +475,7 @@ k6-rs run [OPTIONS] <SCRIPT>
 
 **This is a k6-rs extension not available in k6.**
 
-k6-rs automatically loads environment variables from a `.env` file in the script's directory. Variables set via `--env` / `-e` flags take priority over `.env` values.
+k6-rs reads `.env` files from the working directory and the script directory. Only run scripts from trusted directories because `cmd:` values execute shell commands. Variables set via `--env` / `-e` flags take priority over `.env` values.
 
 ```bash
 # These are equivalent:
@@ -537,7 +551,7 @@ These k6 flags are not implemented. If you need any of these, open an issue.
 | `--execution-segment-sequence` | Distributed execution not supported |
 | `--compatibility-mode` | Not applicable (QuickJS, not goja) |
 | `--type` / `-t` | Archive format not supported |
-| `--include-system-env-vars` | All system env vars are available by default |
+| `--include-system-env-vars` | Pass values explicitly with `-e` or .env |
 | `--batch` | `http.batch()` concurrency limit not enforced |
 | `--batch-per-host` | Per-host batch limit not enforced |
 | `--min-iteration-duration` | Minimum iteration pacing not implemented |

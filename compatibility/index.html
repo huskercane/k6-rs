@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>k6 script compatibility in Rust | k6-rs</title>
+  <meta name="description" content="Check k6-rs support for JavaScript modules, HTTP requests, scenario executors, metrics, thresholds and results before moving a Grafana k6 workload.">
+  <link rel="canonical" href="https://huskercane.github.io/k6-rs/compatibility/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://huskercane.github.io/k6-rs/compatibility/">
+  <meta property="og:title" content="k6 script compatibility in Rust | k6-rs">
+  <meta property="og:description" content="Check k6-rs support for JavaScript modules, HTTP requests, scenario executors, metrics, thresholds and results before moving a Grafana k6 workload.">
+  <meta name="theme-color" content="#f7f8f3">
+  <link rel="icon" href="../mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../style.css">
+  <script src="../copy.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="wrap">
+      <a class="brand" href="../" aria-label="k6-rs home"><img src="../mark.svg" width="32" height="32" alt="">k6-rs</a>
+      <nav aria-label="Documentation">
+        <a href="../getting-started/">Get started</a>
+        <a href="../compatibility/" aria-current="page">Compatibility</a>
+        <a href="../comparison/">Compare</a>
+        <a href="../benchmarks/">Benchmarks</a>
+        <a href="../soak-testing/">Soak testing</a>
+        <a href="../blog/">Field notes</a>
+      </nav>
+      <a class="github" href="https://github.com/huskercane/k6-rs">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+  <main id="main" class="guide">
+    <div class="intro">
+      <p class="eyebrow">Porting guide</p>
+      <h1>Will my k6 script work?</h1>
+      <p class="lead">Start with one user, one request and an explicit check. Add the parts of your workload one at a time. This guide describes the source tree. Your installed release may differ.</p>
+    </div>
+    <div class="layout">
+      <aside class="toc" aria-label="On this page">
+        <p class="eyebrow">On this page</p>
+        <a href="#script">JavaScript and modules</a>
+        <a href="#scenarios">Scenarios and executors</a>
+        <a href="#http">HTTP behavior</a>
+        <a href="#metrics">Metrics and thresholds</a>
+        <a href="#outputs">Outputs and reporting</a>
+        <a class="report-link" href="https://github.com/huskercane/k6-rs/issues/new/choose">Report a difference ↗</a>
+      </aside>
+      <article class="prose">
+        <h2 id="script">JavaScript and modules</h2>
+        <p>k6-rs runs JavaScript with QuickJS. Start with <code>check</code> and <code>sleep</code> from <code>k6</code>, then add <code>k6/http</code>. Use the <a href="../getting-started/#script">offline example</a> to confirm the runner works before introducing your own modules.</p>
+        <p>If your script needs <code>SharedArray</code>, the current JavaScript bindings lack that API. Keep browser workloads in Grafana k6. For a large data set, measure the cost of loading a copy for each virtual user (VU) before increasing concurrency.</p>
+        <h2 id="scenarios">Scenarios and executors</h2>
+        <p>Set the VU count and either the duration or the iteration count explicitly. Defaults, scenario names and iteration identifiers can differ. The source tree supports six executors.</p>
+        <table>
+<thead><tr><th scope="col">What you control</th><th scope="col">Executor names</th></tr></thead>
+<tbody>
+<tr><th scope="row">Concurrent users</th><td><code>constant-vus</code>, <code>ramping-vus</code></td></tr>
+<tr><th scope="row">Starts per time unit</th><td><code>constant-arrival-rate</code>, <code>ramping-arrival-rate</code></td></tr>
+<tr><th scope="row">Total or per-user work</th><td><code>shared-iterations</code>, <code>per-vu-iterations</code></td></tr>
+</tbody></table>
+        <p>Check both the executed and dropped iteration counts. If your test assigns a user account based on an execution ID, verify the mapping with dummy accounts first.</p>
+        <h2 id="http">HTTP behavior</h2>
+        <p>Try GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS. <code>batch()</code> and <code>asyncRequest()</code> are available. Inspect the receiving server’s logs for the actual method and path.</p>
+        <p>Keep batches small. The <code>batch</code> and <code>batchPerHost</code> settings do not yet enforce concurrency limits for <code>http.batch()</code>. Follow <a href="https://github.com/huskercane/k6-rs/issues/28">batch concurrency in issue #28</a>.</p>
+        <p>The <a href="../benchmarks/">baseline probes</a> found that PROPFIND became GET, redirects were undercounted and connection reuse could lead to missing requests. Track <a href="https://github.com/huskercane/k6-rs/issues/23">HTTP semantics</a> and <a href="https://github.com/huskercane/k6-rs/issues/20">connection lifetime</a> separately. The <a href="https://github.com/huskercane/k6-rs/pull/27">pooling changes</a> postdate v0.5.0.</p>
+        <aside class="note">Use test data and a server you control. Keep credentials out of scripts and avoid authenticated requests that redirect to another host.</aside>
+        <h2 id="metrics">Metrics and thresholds</h2>
+        <p>Test each important threshold with a known passing input and a known failing one. Compare the exit codes and summary values with Grafana k6. The <a href="https://github.com/huskercane/k6-rs/issues/21">metrics investigation</a> covers tagged selectors, counters with zero values and percentile differences.</p>
+        <p>Use a small set of stable tag values. A unique tag per request can cause <a href="https://github.com/huskercane/k6-rs/issues/22">large memory increases</a>, even with a single VU.</p>
+        <h2 id="outputs">Outputs and reporting</h2>
+        <p>Use <code>--summary-export result.json</code> for an end-of-run summary or <code>--out json=samples.json</code> for individual samples. For live backends, verify receipt at the destination. See <a href="https://github.com/huskercane/k6-rs/issues/24">InfluxDB and Prometheus delivery</a>.</p>
+        <p>Check the <a href="https://github.com/huskercane/k6-rs/issues/16">compatibility tracker</a> for updates. To report a difference, include both versions, the smallest script that reproduces it, the commands, the observed results and expected behavior. Remove credentials and private URLs.</p>
+        <p class="next"><a href="../comparison/">Compare your script with Grafana k6 →</a></p>
+      </article>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap">
+      <p><strong>k6-rs</strong> · An independent Rust project with partial k6 support.</p>
+      <a href="https://github.com/huskercane/k6-rs/issues/new/choose">Give feedback</a>
+      <a href="https://github.com/huskercane/k6-rs/discussions">Discussions</a>
+      <a href="https://github.com/huskercane/k6-rs/releases">Releases</a>
+    </div>
+  </footer>
+</body>
+</html>

@@ -81,9 +81,8 @@ mod tests {
             .await
             .expect("GET /get");
         assert_eq!(resp.status(), 200);
-        let text = resp.text().await.expect("body text");
-        let body: serde_json::Value = serde_json::from_str(&text).expect("JSON body");
-        assert_eq!(body, serde_json::json!({"status": "ok"}));
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), br#"{"status":"ok"}"#);
         f.stop().await;
     }
 

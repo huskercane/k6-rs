@@ -8,6 +8,41 @@ back-fill Rust unit tests for edge cases the harness can't observe.
 
 Historical inventory from July 2026. For the January 2027 comparison with k6 v2.4.0, see the [measured results and reproducible probes](docs/benchmarks/2027-01-01/README.md). CI still pins v2.0.0.
 
+## Hyper connection reuse
+
+For [#20](https://github.com/huskercane/k6-rs/issues/20), the second scenario checked out a closed sender after the first scenario's Tokio runtime had stopped its driver. Each coroutine VU now owns its Hyper pool. A sender still busy after one driver turn is discarded. On a reused connection, a transport failure before response headers can trigger one fresh attempt for an idempotent method or a request known to be unsent. This can produce two server arrivals for one logical GET if the server loses the first response.
+
+Run `cargo test --release --locked -p k6-rs --test http_pool -- --include-ignored` to include the longer acceptance test. The CLI tests compare summary metrics with requests recorded separately by a loopback server. These results are from macOS arm64 after the fix.
+
+| Workload | Client | Server |
+| --- | --- | --- |
+| Two one-VU scenarios 300 ms apart, 100 runs | 200 requests, zero errors | Two GETs on separate connections in every run |
+| 16 VUs × 6,250 iterations | 100,000 requests, zero errors | 100,000 unique IDs over 16 connections |
+| Early response while the 8 MiB upload is still blocked | Both requests succeeded | Next GET arrived on a fresh connection |
+| Reused GET loses its response | One fresh attempt, then success or a reported failure | At most two arrivals per logical GET |
+| Response lost after the POST body arrived | One failure in four requests | One complete POST, no replay |
+| Shutdown with a pending second GET | One completed request | Two arrivals, then socket closed |
+
+The suite also covers staggered VU completion, overlapping scenarios, idle peer closes and both reuse options. The `profiling/baseline/wire.js` probe used three workload connections with `noVUConnectionReuse` in both Hyper and k6 v2.4.0. The separate [method and redirect differences](https://github.com/huskercane/k6-rs/issues/23) remain.
+
+### Redirect cookies
+
+The Hyper client handles a raw `Cookie` header and `params.cookies` consistently. It retains both, along with `Authorization`, on redirects to the initial hostname or its subdomains, including across ports. Once stripped on a redirect elsewhere, credentials stay removed.
+
+In a local HTTP/1.1 test with two ports, Grafana k6 v2.4.0 retained `Authorization` and `params.cookies` on a port change but dropped the raw `Cookie` header. It also reapplied `params.cookies` on an unrelated host. The CLI test deliberately checks that k6-rs strips both forms on that hop.
+
+### Reproducing the pool limits
+
+Build with `cargo build --release --locked -p k6-rs`, then run `node profiling/baseline/pool.cjs` with Grafana k6 on PATH. Optionally pass paths to the binaries to compare as positional arguments. The probe uses a loopback HTTP/1.1 server, 20 iterations per VU, a 1 ms response delay and 2 ms between scheduled VU starts. Without staggering, two k6 comparison runs hit connection resets at 50 VUs. The table shows accepted sockets from one complete staggered comparison on macOS arm64.
+
+| Workload | GETs | cc86aad | Revised pool | k6 v2.4.0 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 VU cycling through five hostnames | 100 | 100 | 5 | 5 |
+| 10 VUs batching six GETs per iteration | 1,200 | 783 | 60 | 60 |
+| 50 VUs batching six GETs per iteration | 6,000 | 4,072 | 300 | 300 |
+
+All three runs delivered every expected GET. The probe also measures concurrency with a separate 20 ms response delay. Over ten batches of six GETs from one VU, the revised pool reached two requests in flight (median 66.5 ms per batch) and k6 reached six (22 ms). See [#28](https://github.com/huskercane/k6-rs/issues/28). Timings and connection counts can vary with scheduling.
+
 ## Current Counts
 
 | Suite | Count | Command |

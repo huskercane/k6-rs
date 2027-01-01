@@ -382,7 +382,7 @@ pub(crate) fn build_coroutine_vu_spec(
                     s.outstanding = s.outstanding.saturating_sub(n);
                 });
 
-                runtime::drain_pending_jobs(&rt);
+                runtime::drain_pending_jobs(&ctx);
 
                 let settled =
                     ctx.with(|ctx| ctx.globals().get::<_, bool>("__done").unwrap_or(false));

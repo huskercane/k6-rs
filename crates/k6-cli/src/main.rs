@@ -437,6 +437,11 @@ async fn run_test(
     } else {
         AnyHttpClient::Hyper(HyperHttpClient::from_config(&test_config)?)
     });
+    if test_config.insecure_skip_tls_verify {
+        eprintln!(
+            "warning: insecureSkipTLSVerify disables TLS certificate verification for this run"
+        );
+    }
     let handle = tokio::runtime::Handle::current();
     let cancel = CancellationToken::new();
     let metrics = BuiltinMetrics::new();

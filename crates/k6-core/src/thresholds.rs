@@ -145,6 +145,10 @@ pub fn validate(
         };
         MetricSelector::parse(metric)
             .map_err(|error| InvalidThreshold(format!("{metric:?}: {error}")))?;
+        // The parser ignores spaces after the braces. k6 does not.
+        if metric.contains('{') && !metric.ends_with('}') {
+            return Err(InvalidThreshold(format!("{metric:?} must end with '}}'")));
+        }
         if has_empty_tag(metric) {
             return Err(InvalidThreshold(format!(
                 "{metric:?}: a tag needs a name and a value, and an empty value needs quotes"
@@ -174,7 +178,7 @@ pub fn validate(
 /// after the colon. The parser allows both, because it also reads the names of stored
 /// series, which have no quotes around an empty value.
 fn has_empty_tag(metric: &str) -> bool {
-    let Some((_, tags)) = metric.trim_end().split_once('{') else {
+    let Some((_, tags)) = metric.split_once('{') else {
         return false;
     };
     tags.strip_suffix('}')
@@ -182,7 +186,7 @@ fn has_empty_tag(metric: &str) -> bool {
         .split(',')
         .any(|tag| {
             tag.split_once(':')
-                .is_none_or(|(_, value)| value.trim().is_empty())
+                .is_none_or(|(_, value)| value.is_empty())
         })
 }
 
@@ -1272,11 +1276,14 @@ mod tests {
             ("orders{}", "count<1", "a tag needs a name and a value"),
             ("orders{w:}", "count<1", "a tag needs a name and a value"),
             ("orders{w:a", "count<1", "unbalanced braces"),
+            ("orders{w:a} ", "count<1", "must end with '}'"),
         ] {
             let error = check(metric, expression).unwrap_or_default();
             assert!(error.contains(reason), "{metric} {expression}: {error}");
         }
         assert_eq!(check(r#"orders{w:"",v:a:b}"#, " count <= 1e3 "), None);
+        // A space is a value, if an empty one.
+        assert_eq!(check("orders{w: }", "count<1"), None);
     }
 
     /// A built-in metric that is missing here could not have thresholds.

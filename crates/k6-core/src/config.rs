@@ -245,7 +245,7 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
         let unit_start = i;
         while i < bytes.len() {
             let c = s[i..].chars().next().unwrap();
-            if c.is_ascii_alphabetic() || c == 'µ' {
+            if c.is_ascii_alphabetic() || matches!(c, '\u{b5}' | '\u{3bc}') {
                 i += c.len_utf8();
             } else {
                 break;
@@ -258,7 +258,8 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
 
         let nanos = match unit {
             "ns" => number,
-            "us" | "µs" => number * 1_000.0,
+            // The micro sign and the Greek letter.
+            "us" | "\u{b5}s" | "\u{3bc}s" => number * 1_000.0,
             "ms" => number * 1_000_000.0,
             "s" => number * 1_000_000_000.0,
             "m" => number * 60.0 * 1_000_000_000.0,
@@ -479,45 +480,86 @@ fn parse_one_threshold(metric_name: &str, v: &Value) -> Result<crate::thresholds
         Value::Object(obj) => obj,
         _ => bail!("threshold entry for {metric_name} must be a string or object, got {v}"),
     };
-    let field = |name| obj.get(name).unwrap_or(&Value::Null);
-    let expected = |name: &str, kind: &str, value: &Value| {
+    let wrong_type = |name: &str, kind: &str, value: &Value| {
         anyhow::anyhow!("threshold for {metric_name}: {name} must be {kind}, got {value}")
     };
-    let expression = match field("threshold") {
-        Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        other => return Err(expected("threshold", "a string", other)),
-    };
-    let abort_on_fail = match field("abortOnFail") {
-        Value::Null => false,
-        Value::Bool(abort) => *abort,
-        other => return Err(expected("abortOnFail", "a boolean", other)),
-    };
-    // As in k6, a number is in milliseconds, and a negative delay is no delay.
-    let delay_abort_eval = match field("delayAbortEval") {
-        Value::Null => std::time::Duration::ZERO,
-        Value::Number(ms) => {
-            let seconds = ms.as_f64().unwrap_or(0.0).max(0.0) / 1000.0;
-            std::time::Duration::try_from_secs_f64(seconds)
-                .with_context(|| format!("threshold for {metric_name}: delayAbortEval {ms}"))?
+    let mut threshold = crate::thresholds::Threshold::from_expression("");
+    // As in k6, the case of a name does not matter, null leaves the default, and of
+    // several spellings the last in byte order wins, but all must have the right type.
+    let mut fields: Vec<_> = obj.iter().filter(|(_, value)| !value.is_null()).collect();
+    fields.sort_by_key(|(name, _)| *name);
+    for (name, value) in fields {
+        if name.eq_ignore_ascii_case("threshold") {
+            let expression = value.as_str();
+            threshold.expression = expression
+                .ok_or_else(|| wrong_type(name, "a string", value))?
+                .to_owned();
+        } else if name.eq_ignore_ascii_case("abortOnFail") {
+            let abort = value.as_bool();
+            threshold.abort_on_fail = abort.ok_or_else(|| wrong_type(name, "a boolean", value))?;
+        } else if name.eq_ignore_ascii_case("delayAbortEval") {
+            threshold.delay_abort_eval = match value {
+                Value::Number(ms) => delay_from_millis(ms.as_f64().unwrap_or(0.0)),
+                Value::String(s) => parse_delay(s)
+                    .with_context(|| format!("threshold for {metric_name}: {name} {s:?}"))?,
+                _ => return Err(wrong_type(name, "a duration", value)),
+            };
         }
-        Value::String(s) => {
-            let magnitude = s.strip_prefix('-');
-            let delay = parse_duration(magnitude.unwrap_or(s)).with_context(|| {
-                format!("threshold for {metric_name}: invalid delayAbortEval {s:?}")
-            })?;
-            if magnitude.is_some() {
-                std::time::Duration::ZERO
-            } else {
-                delay
-            }
-        }
-        other => return Err(expected("delayAbortEval", "a duration", other)),
+    }
+    Ok(threshold)
+}
+
+/// A negative delay is no delay, and one that is too long never ends.
+fn delay_from_millis(ms: f64) -> Duration {
+    if ms > 0.0 {
+        Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(Duration::MAX)
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Parse a number of milliseconds or a duration such as `-1d2h30m`, as k6 does. It is
+/// stricter than [`parse_duration`] about spaces and days, and allows a sign.
+fn parse_delay(text: &str) -> Result<Duration> {
+    if let Some(ms) = crate::go_float::parse(text) {
+        return Ok(delay_from_millis(ms));
+    }
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    anyhow::ensure!(
+        !unsigned.contains(char::is_whitespace),
+        "a duration has no spaces"
+    );
+    // Only whole days, and only before the other units.
+    let (days, rest) = match unsigned.split_once('d') {
+        Some((days, rest)) => (Some(days), rest),
+        None => (None, unsigned),
     };
-    Ok(crate::thresholds::Threshold {
-        expression,
-        abort_on_fail,
-        delay_abort_eval,
+    anyhow::ensure!(!rest.contains('d'), "days must come first");
+    let mut delay = match rest {
+        "" if days.is_some() => Duration::ZERO,
+        // Without a unit this would be a number, which was ruled out.
+        _ if rest.ends_with(|c: char| c.is_ascii_digit() || c == '.') => {
+            bail!("missing duration unit")
+        }
+        _ => parse_duration(rest)?,
+    };
+    // Where Go's durations end.
+    anyhow::ensure!(
+        delay <= Duration::from_nanos(1 << 63),
+        "duration out of range"
+    );
+    if let Some(days) = days {
+        anyhow::ensure!(
+            !days.is_empty() && days.bytes().all(|b| b.is_ascii_digit()),
+            "days must be a whole number"
+        );
+        let seconds = days.parse().unwrap_or(u64::MAX).saturating_mul(24 * 60 * 60);
+        delay = delay.saturating_add(Duration::from_secs(seconds));
+    }
+    Ok(if text.starts_with('-') {
+        Duration::ZERO
+    } else {
+        delay
     })
 }
 
@@ -896,23 +938,59 @@ mod tests {
     }
 
     #[test]
-    fn delay_abort_eval_takes_numbers_and_negative_durations() {
-        for (delay, millis) in [
-            (json!(1500), 1500),
-            (json!("2s"), 2000),
-            (json!(-5), 0),
-            (json!("-1s"), 0),
-            (json!(null), 0),
-        ] {
+    fn delay_abort_eval_is_read_as_in_k6() {
+        let delay = |delay: Value| {
             let threshold = json!({ "threshold": "rate>0", "delayAbortEval": delay });
-            let config =
-                parse_options(&json!({ "thresholds": { "checks": [threshold] } })).unwrap();
-            assert_eq!(
-                config.thresholds["checks"][0].delay_abort_eval,
-                Duration::from_millis(millis),
-                "{delay}"
-            );
+            let config = parse_options(&json!({ "thresholds": { "checks": [threshold] } }))?;
+            anyhow::Ok(config.thresholds["checks"][0].delay_abort_eval)
+        };
+        for (value, millis) in [
+            (json!(1500), 1500),
+            (json!(-5), 0),
+            (json!(null), 0),
+            (json!("1e3"), 1000),
+            (json!("1_000"), 1000),
+            (json!("+5"), 5),
+            (json!("NaN"), 0),
+            (json!("2s"), 2000),
+            (json!("+1s"), 1000),
+            (json!("-1s"), 0),
+            (json!("1s500ms"), 1500),
+            (json!("1\u{b5}s1\u{3bc}s998us"), 1),
+            (json!("+1d2h"), 26 * 60 * 60 * 1000),
+        ] {
+            let expected = Duration::from_millis(millis);
+            assert_eq!(delay(value.clone()).unwrap(), expected, "{value}");
         }
+        for value in [json!("inf"), json!("1e30"), json!(1e30)] {
+            assert_eq!(delay(value.clone()).unwrap(), Duration::MAX, "{value}");
+        }
+        for text in [
+            "", "x", "s", "+", "- 1s", "+-1s", "--1s", " 1s", "1s ", " 5", "5 ", "1 s", "1.5d",
+            "1d1d", "2h1d", "d", "1d5", "1m30", "1D", "1w", "1e3s", "1_000s", "1e999",
+            "99999999999h",
+        ] {
+            assert!(delay(json!(text)).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn threshold_fields_ignore_case() {
+        let parse = |entry: Value| parse_options(&json!({ "thresholds": { "checks": [entry] } }));
+        let config = parse(json!({
+            "Threshold": "rate>0", "abortonfail": true, "DELAYABORTEVAL": "1s",
+        }))
+        .unwrap();
+        assert_eq!(
+            config.thresholds["checks"],
+            [crate::thresholds::Threshold {
+                expression: "rate>0".into(),
+                abort_on_fail: true,
+                delay_abort_eval: Duration::from_secs(1),
+            }]
+        );
+        let both = json!({ "threshold": "rate>0", "abortOnFail": "x", "abortonfail": true });
+        assert!(parse(both).is_err());
     }
 
     #[test]

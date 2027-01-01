@@ -55,7 +55,9 @@ fn parse_hex(text: &str) -> Option<f64> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let mut exponent = sign * digits.parse::<i64>().unwrap_or(i64::from(i32::MAX));
+    // Far out of range already, and leaves room for the adjustments below.
+    let limit = i64::from(i32::MAX);
+    let mut exponent = sign * digits.parse::<i64>().map_or(limit, |e| e.min(limit));
 
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     if whole.is_empty() && fraction.is_empty() {
@@ -110,6 +112,9 @@ mod tests {
             ("0x1p-1074", f64::from_bits(1)),
             ("0x1.fffffffffffffp1023", f64::MAX),
             ("0x10000000000000000000p-76", 1.0),
+            ("0x1.0p-9223372036854775807", 0.0),
+            ("0x0.0p-9223372036854775807", 0.0),
+            ("0x1.0p-99999999999999999999", 0.0),
             ("inf", f64::INFINITY),
             ("-Infinity", f64::NEG_INFINITY),
         ] {
@@ -152,6 +157,7 @@ mod tests {
             "-1e999",
             "0x1p9999",
             "0x1p99999999999999999999",
+            "0x100000000000000000000000p9223372036854775807",
         ] {
             assert_eq!(parse(text), None, "{text}");
         }

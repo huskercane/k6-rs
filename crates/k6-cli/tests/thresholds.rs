@@ -353,6 +353,7 @@ fn invalid_thresholds_stop_the_run_before_setup() {
         "'orders{w:a,}': ['count<5']",
         "'orders{w:a': ['count<5']",
         "'orders {w:a}': ['count<5']",
+        "'orders{w:a} ': ['count<5']",
     ] {
         let (code, log) = run_with_thresholds(thresholds, &[]);
         assert_eq!(code, Some(104), "{thresholds}: {log}");
@@ -373,6 +374,9 @@ fn valid_thresholds_need_no_samples() {
          'lat{w:a}': ['p(9_5)<5'], 'lat{w:b}': null,
          'orders{w:c}': [{ threshold: 'count<5', abortOnFail: null, delayAbortEval: null }],
          'orders{w:d}': [{ threshold: 'count<5', abortOnFail: true, delayAbortEval: 5 }],
+         'orders{w: }': ['count<5'], 'orders{w:f}': ['count>=0x0.0p-9223372036854775807'],
+         'orders{w:g}': [{ Threshold: 'count<5', delayAbortEval: '+1s' }],
+         'orders{w:h}': [{ threshold: 'count<5', delayAbortEval: '1e3' }],
          'orders{w:e}': [{ threshold: 'count<5', abortOnFail: true, delayAbortEval: '-1s' }],
          http_reqs: ['count>=0'], http_req_failed: ['rate<1'], checks: ['rate>0.5'],
          'http_req_duration{status:200}': ['p(95)<5'], http_req_tls_handshaking: ['max<5'],
@@ -412,6 +416,8 @@ fn threshold_fields_of_the_wrong_type_are_always_rejected() {
         // Ignoring this would let a run continue that should stop.
         "orders: [{ threshold: 'count<5', abortOnFail: 'true' }]",
         "orders: [{ threshold: 'count<5', abortOnFail: 1 }]",
+        "orders: [{ threshold: 'count<5', abortonfail: 'true' }]",
+        "orders: [{ threshold: 'count<5', delayAbortEval: '- 1s' }]",
         "orders: [{ threshold: 'count<5', delayAbortEval: 'x' }]",
         "orders: [{ threshold: 'count<5', delayAbortEval: true }]",
     ] {

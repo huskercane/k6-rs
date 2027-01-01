@@ -17,7 +17,6 @@ use k6_js::http_client::ReqwestHttpClient;
 use k6_js::hyper_client::{AnyHttpClient, HyperHttpClient};
 use k6_js::pool;
 use k6_js::vu::{self, QuickJsVu};
-use rquickjs::CatchResultExt;
 
 // Serialize aggregate gauge updates so concurrent starts/stops cannot publish
 // stale totals. The guard also releases a scenario's contribution on errors.
@@ -366,7 +365,14 @@ async fn run_test(
     };
 
     // Extract options from the script by evaluating it in a temporary context.
-    let script_options = extract_options(&script, &env_vars)?;
+    let script_options = tokio::task::block_in_place(|| {
+        QuickJsVu::exported_options(
+            &script,
+            &env_vars,
+            script_dir.clone(),
+            tokio::runtime::Handle::current(),
+        )
+    })?;
 
     // Merge config file options (lowest priority) with script options (higher priority)
     let options = if let Some(path) = config_path {
@@ -1542,82 +1548,6 @@ fn merge_json(base: serde_json::Value, overlay: serde_json::Value) -> serde_json
         }
         (_, overlay) => overlay,
     }
-}
-
-/// The message for a script that does not parse, or `None` if `error` was thrown
-/// by running it.
-fn syntax_error(error: &rquickjs::CaughtError<'_>) -> Option<String> {
-    let rquickjs::CaughtError::Exception(exception) = error else {
-        return None;
-    };
-    // A parse error is located in the script, but has no call frame. Running code
-    // can throw a SyntaxError too, for example from JSON.parse.
-    let name: String = exception.as_object().get("name").ok()?;
-    let stack = exception.stack()?;
-    let location = stack.trim().strip_prefix("at eval_script:")?;
-    if name != "SyntaxError" || location.contains('\n') {
-        return None;
-    }
-    let message = exception.message().unwrap_or_default();
-    let hint = if message.contains("export") {
-        "\nk6-rs needs each `export` to start on its own line, and supports only \
-         exported functions, `const`, `let` and `var`"
-    } else {
-        ""
-    };
-    Some(format!(
-        "script syntax error at {location}: {message}{hint}"
-    ))
-}
-
-fn extract_options(script: &str, env_vars: &[(String, String)]) -> Result<serde_json::Value> {
-    let rt = k6_js::runtime::create_runtime()?;
-    let ctx = k6_js::runtime::create_context(&rt)?;
-
-    let options = ctx.with(|ctx| -> Result<serde_json::Value> {
-        let globals = ctx.globals();
-        let env_obj = rquickjs::Object::new(ctx.clone())?;
-        for (key, val) in env_vars {
-            env_obj.set(key.as_str(), val.as_str())?;
-        }
-        globals.set("__ENV", env_obj)?;
-
-        // Option extraction runs before the real VU context exists. Stub the
-        // metric constructors so init-time declarations don't abort before
-        // `export const options` is reached.
-        ctx.eval::<(), _>(
-            r#"
-            globalThis.Trend = function() { return { add: function() {} }; };
-            globalThis.Rate = function() { return { add: function() {} }; };
-            globalThis.Counter = function() { return { add: function() {} }; };
-            globalThis.Gauge = function() { return { add: function() {} }; };
-            globalThis.console = {
-                log: function() {},
-                warn: function() {},
-                error: function() {},
-            };
-            "#,
-        )?;
-
-        // Evaluate just enough to get options — skip HTTP calls,
-        // and ignore what they throw. A script that does not parse must stop here,
-        // or it would run with the default load.
-        if let Err(error) = ctx.eval::<(), _>(script).catch(&ctx)
-            && let Some(message) = syntax_error(&error)
-        {
-            anyhow::bail!(message);
-        }
-
-        let json_str: Option<String> = ctx
-            .eval("typeof __k6_options === 'object' ? JSON.stringify(__k6_options) : null")
-            .ok();
-
-        Ok(json_str
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(serde_json::json!({})))
-    })?;
-
-    Ok(options)
 }
 
 fn print_banner(

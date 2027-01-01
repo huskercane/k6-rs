@@ -36,7 +36,14 @@ fn run(script: &str, args: &[&str]) -> (Output, usize) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.js");
     std::fs::write(&path, script.replace("URL", &url)).unwrap();
-    std::fs::write(dir.path().join("lib.js"), "export const answer = 42;\n").unwrap();
+    std::fs::write(
+        dir.path().join("lib.js"),
+        "export let options = { vus: 1, iterations: 5 };
+         const headers = options.iterations;
+         export const answer = 42;
+         export function libIterations() { return headers + options.iterations; }",
+    )
+    .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_k6-rs"))
         .args(["run", "--no-summary"])
         .args(args)
@@ -72,8 +79,8 @@ fn applies_options_that_share_a_line_with_an_import() {
 }
 
 #[test]
-fn applies_options_exported_with_let_or_var() {
-    for keyword in ["let", "var"] {
+fn applies_options_however_they_are_declared() {
+    for keyword in ["let", "var", "const /* load */"] {
         let (output, requests) = run(
             &format!(
                 "import http from 'k6/http';
@@ -113,16 +120,97 @@ fn rejects_exports_it_cannot_apply_before_generating_load() {
 }
 
 #[test]
-fn syntax_error_thrown_by_running_code_is_not_a_script_syntax_error() {
-    // `http` does not exist while options are extracted, so init code may throw there.
+fn applies_options_declared_after_init_code_that_uses_the_api() {
     let (output, requests) = run(
         "import http from 'k6/http';
+         import { Trend } from 'k6/metrics';
+         const get = http.get; const trend = new Trend('t'); console.log('init');
          export const options = { vus: 1, iterations: 3 };
-         if (typeof http === 'undefined') JSON.parse('{');
-         export default function () { http.get('URL'); }",
+         export default function () { get('URL'); }",
         &[],
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert_eq!(requests, 3, "{stderr}");
+}
+
+#[test]
+fn applies_the_final_value_of_reassigned_options() {
+    let (output, requests) = run(
+        "import http from 'k6/http';
+         export let options = { vus: 1, iterations: 4 };
+         options = { vus: 1, iterations: 2 };
+         export default function () { http.get('URL'); }",
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(requests, 2, "{stderr}");
+}
+
+#[test]
+fn options_of_an_imported_module_do_not_configure_the_run() {
+    let import = "import { answer, libIterations } from './lib.js';";
+    let options = "export const options = { vus: 1, iterations: 2 };";
+    let var = "export var options = options || { vus: 1, iterations: 2 };";
+    for (first, second) in [
+        (import, options),
+        (options, import),
+        (import, var),
+        (var, import),
+    ] {
+        let (output, requests) = run(
+            &format!(
+                "import http from 'k6/http';
+                 {first}
+                 {second}
+                 const headers = 'not the one in lib.js';
+                 export default function () {{
+                     if (answer === 42 && libIterations() === 10 && options.iterations === 2) http.get('URL');
+                 }}"
+            ),
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(requests, 2, "{first}: {stderr}");
+    }
+}
+
+#[test]
+fn rejects_scripts_whose_init_code_fails_before_generating_load() {
+    for (init, error) in [
+        ("missing();", "script evaluation error"),
+        // A SyntaxError, but not in the script itself.
+        ("JSON.parse('{');", "script evaluation error"),
+        (
+            "http.get('URL');",
+            "makes an HTTP request in the init context",
+        ),
+        (
+            "ws.connect('URL'.replace('http', 'ws'), null, () => {});",
+            "opens a WebSocket in the init context",
+        ),
+        (
+            "try { new grpc.Client().connect('URL'.slice(7, -1), { plaintext: true }); } catch {}",
+            "opens a gRPC connection in the init context",
+        ),
+        ("import{sleep check}from'k6';", "this import is malformed"),
+        ("import{sleep,sleep}from'k6';", "this import is malformed"),
+    ] {
+        let (output, requests) = run(
+            &format!(
+                "import http from 'k6/http';
+                 {init}
+                 export const options = {{ vus: 1, iterations: 3 }};
+                 export default function () {{ http.get('URL'); }}"
+            ),
+            // Creating the setup() context would report most of these too.
+            &["--no-setup"],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{init}: {stderr}");
+        assert!(stderr.contains(error), "{init}: {stderr}");
+        assert_eq!(requests, 0, "{init}: {stderr}");
+    }
 }

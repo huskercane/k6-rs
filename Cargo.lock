@@ -1374,7 +1374,6 @@ dependencies = [
  "dotenvy",
  "k6-core",
  "k6-js",
- "rquickjs",
  "serde_json",
  "tempfile",
  "tokio",

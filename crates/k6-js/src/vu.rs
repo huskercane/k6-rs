@@ -70,9 +70,7 @@ impl QuickJsVu {
             Self::register_random_seed(&ctx)?;
 
             // Evaluate the script
-            ctx.eval::<(), _>(script)
-                .catch(&ctx)
-                .map_err(|e| anyhow::anyhow!("script evaluation error: {e:?}"))?;
+            evaluate_script(&ctx, script)?;
 
             Ok::<_, anyhow::Error>(())
         })?;
@@ -198,6 +196,95 @@ impl QuickJsVu {
         batch_limits: BatchLimits,
         control: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<Self> {
+        Self::build(
+            vu_id,
+            script,
+            env,
+            handle,
+            client,
+            backpressure,
+            metrics,
+            script_dir,
+            console_output,
+            batch_limits,
+            control,
+            |_| Ok(()),
+        )
+    }
+
+    /// Run the script's init code with the full k6 API but no network access, and
+    /// return the options it exports. Any init error is returned: options that were
+    /// not reached would otherwise be replaced by the default load.
+    ///
+    /// `script` must be transformed by `prepare_script_with_dir()`. As with
+    /// [`Self::new_full_with_console`], do not call this on a thread that is driving
+    /// the runtime.
+    pub fn exported_options(
+        script: &str,
+        env: &[(String, String)],
+        script_dir: Option<PathBuf>,
+        handle: tokio::runtime::Handle,
+    ) -> Result<serde_json::Value> {
+        let attempts = NetworkAttempts::default();
+        let vu = Self::build(
+            0,
+            script,
+            env,
+            handle,
+            Arc::new(RefusingClient(attempts.clone())),
+            Backpressure::new(1),
+            Some(BuiltinMetrics::new()),
+            script_dir,
+            // Init code runs again in every other context, and those do print.
+            Some(k6_core::console::ConsoleSink::discard()),
+            BatchLimits::default(),
+            None,
+            |ctx| {
+                // Every WebSocket and gRPC call needs a connection from one of these.
+                for (function, what) in [
+                    ("__ws_open", "opens a WebSocket"),
+                    ("__grpc_connect", "opens a gRPC connection"),
+                ] {
+                    let attempts = attempts.clone();
+                    let refuse = move || -> rquickjs::Result<()> {
+                        Err(rquickjs::Error::new_from_js_message(
+                            "call",
+                            "connection",
+                            attempts.refuse(what).to_string(),
+                        ))
+                    };
+                    ctx.globals()
+                        .set(function, Function::new(ctx.clone(), refuse)?)?;
+                }
+                Ok(())
+            },
+        );
+        // Checked first: init code may have caught the refusal, or failed due to it.
+        if let Some(what) = attempts.0.get() {
+            anyhow::bail!(
+                "the script {what} in the init context, which is not supported; \
+                 move it to setup() or the default function"
+            );
+        }
+        vu?.options()
+    }
+
+    /// `before_script` runs once the k6 API is registered.
+    #[allow(clippy::too_many_arguments)]
+    fn build<C: HttpClient + 'static>(
+        vu_id: u32,
+        script: &str,
+        env: &[(String, String)],
+        handle: tokio::runtime::Handle,
+        client: Arc<C>,
+        backpressure: Backpressure,
+        metrics: Option<BuiltinMetrics>,
+        script_dir: Option<PathBuf>,
+        console_output: Option<k6_core::console::ConsoleSink>,
+        batch_limits: BatchLimits,
+        control: Option<tokio_util::sync::CancellationToken>,
+        before_script: impl FnOnce(&rquickjs::Ctx<'_>) -> Result<()>,
+    ) -> Result<Self> {
         let hook_cancel = control.clone();
         let rt = runtime::create_runtime()?;
         if let Some(control) = control.clone() {
@@ -273,10 +360,10 @@ impl QuickJsVu {
                 crate::api::metrics::register(&ctx, m.registry.clone())?;
             }
 
+            before_script(&ctx)?;
+
             // Evaluate the script
-            ctx.eval::<(), _>(script)
-                .catch(&ctx)
-                .map_err(|e| anyhow::anyhow!("script evaluation error: {e:?}"))?;
+            evaluate_script(&ctx, script)?;
 
             Ok::<_, anyhow::Error>(())
         })?;
@@ -296,6 +383,27 @@ impl QuickJsVu {
             metrics,
             exec_fn: None,
         })
+    }
+
+    /// The options the script exports, as they are once init code has finished.
+    /// An empty object if it exports none.
+    fn options(&self) -> Result<serde_json::Value> {
+        let json: Option<String> = self.ctx.with(|ctx| {
+            ctx.eval(
+                "globalThis.__k6_options == null ? null : (JSON.stringify(__k6_options) ?? 'null')",
+            )
+            .catch(&ctx)
+            .map_err(|e| anyhow::anyhow!("reading the exported options: {e}"))
+        })?;
+        let Some(json) = json else {
+            return Ok(serde_json::json!({}));
+        };
+        let options: serde_json::Value = serde_json::from_str(&json)?;
+        anyhow::ensure!(
+            options.is_object(),
+            "the exported options must be an object"
+        );
+        Ok(options)
     }
 
     /// Attach metrics collection to this VU.
@@ -641,6 +749,73 @@ impl QuickJsVu {
     }
 }
 
+/// What the script first tried to do on the network while that was not allowed.
+#[derive(Clone, Default)]
+struct NetworkAttempts(Arc<std::sync::OnceLock<&'static str>>);
+
+impl NetworkAttempts {
+    fn refuse(&self, what: &'static str) -> anyhow::Error {
+        let _ = self.0.set(what);
+        anyhow::anyhow!("network access is not supported in the init context")
+    }
+}
+
+struct RefusingClient(NetworkAttempts);
+
+impl HttpClient for RefusingClient {
+    async fn send(&self, _: k6_core::traits::HttpRequest) -> Result<k6_core::traits::HttpResponse> {
+        Err(self.0.refuse("makes an HTTP request"))
+    }
+}
+
+/// Evaluate the user's script, telling a script that does not parse from one that
+/// throws.
+fn evaluate_script(ctx: &rquickjs::Ctx<'_>, script: &str) -> Result<()> {
+    ctx.eval::<(), _>(script)
+        .catch(ctx)
+        .map_err(|e| match syntax_error(&e, script) {
+            Some(message) => anyhow::anyhow!(message),
+            None => anyhow::anyhow!("script evaluation error: {e:?}"),
+        })
+}
+
+/// The message for a script that does not parse, or `None` if `error` was thrown
+/// by running it.
+fn syntax_error(error: &rquickjs::CaughtError<'_>, script: &str) -> Option<String> {
+    let rquickjs::CaughtError::Exception(exception) = error else {
+        return None;
+    };
+    // A parse error is located in the script, but has no call frame. Running code
+    // can throw a SyntaxError too, for example from JSON.parse.
+    let name: String = exception.as_object().get("name").ok()?;
+    let stack = exception.stack()?;
+    let location = stack.trim().strip_prefix("at eval_script:")?;
+    if name != "SyntaxError" || location.contains('\n') {
+        return None;
+    }
+    let message = exception.message().unwrap_or_default();
+    let line = location
+        .split_once(':')
+        .and_then(|(line, _)| {
+            script
+                .lines()
+                .nth(line.parse::<usize>().ok()?.checked_sub(1)?)
+        })
+        .unwrap_or_default();
+    let hint = if line.trim_start().starts_with("import") {
+        // Well-formed imports were removed when the script was prepared.
+        "\nthis import is malformed or not supported"
+    } else if message.contains("export") {
+        "\nk6-rs needs each `export` to start on its own line, and supports only \
+         exported functions, `const`, `let` and `var`"
+    } else {
+        ""
+    };
+    Some(format!(
+        "script syntax error at {location}: {message}{hint}"
+    ))
+}
+
 /// Wraps a k6-style script so that `export default function` and
 /// `export const options` are accessible as globals.
 ///
@@ -655,6 +830,13 @@ pub fn prepare_script(source: &str) -> String {
 
 /// Same as `prepare_script` but resolves local imports relative to `script_dir`.
 pub fn prepare_script_with_dir(source: &str, script_dir: Option<&Path>) -> String {
+    // Only the script being run configures the load. An imported module's `options`
+    // are an ordinary export.
+    prepare_module(source, script_dir, "__k6_options")
+}
+
+/// Rewrite one module. `options_global` is where its exported `options` can be read.
+fn prepare_module(source: &str, script_dir: Option<&Path>, options_global: &str) -> String {
     let mut output = String::new();
     let mut inlined_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
 
@@ -705,27 +887,27 @@ pub fn prepare_script_with_dir(source: &str, script_dir: Option<&Path>) -> Strin
             || trimmed.starts_with("export var ")
             || trimmed.starts_with("export const ")
         {
-            // export const/let/var foo = ... → globalThis.foo = ...
-            let rest = trimmed
-                .strip_prefix("export const ")
-                .or_else(|| trimmed.strip_prefix("export let "))
-                .or_else(|| trimmed.strip_prefix("export var "))
-                .unwrap()
-                .trim_start();
-            // Extract the variable name
-            if let Some(name) = rest.split(|c: char| !is_ident_char(c)).next() {
-                let after_name = &rest[name.len()..];
-                output.push_str(&format!("globalThis.{name}"));
-                if name == "options" {
-                    // Read by the CLI to configure the run.
-                    output.push_str(" = globalThis.__k6_options");
+            let (keyword, rest) = trimmed["export ".len()..].split_once(' ').unwrap();
+            match exported_name(rest) {
+                Some(("options", after_name)) => {
+                    // Stays a variable, read through a getter: the script may assign
+                    // it again, and another module may have its own. Defining the
+                    // getter fails, harmlessly, if the script being run has a
+                    // `var options`, as it then cannot import this one.
+                    output.push_str(&format!(
+                        "Reflect.defineProperty(globalThis, '{options_global}', \
+                         {{ get: () => options, configurable: true }}); \
+                         {keyword} options{after_name}"
+                    ));
                 }
-                output.push_str(after_name);
-                output.push('\n');
-            } else {
-                output.push_str(line);
-                output.push('\n');
+                // export const/let/var foo = ... → globalThis.foo = ...
+                Some((name, after_name)) => {
+                    output.push_str(&format!("globalThis.{name}{after_name}"));
+                }
+                // Left as it is, which QuickJS rejects.
+                None => output.push_str(line),
             }
+            output.push('\n');
         } else {
             output.push_str(line);
             output.push('\n');
@@ -733,6 +915,17 @@ pub fn prepare_script_with_dir(source: &str, script_dir: Option<&Path>) -> Strin
     }
 
     output
+}
+
+/// Split `name = value` after its name. `None` if the name is not written plainly on
+/// this line, such as a destructuring pattern or a name with escapes.
+fn exported_name(declaration: &str) -> Option<(&str, &str)> {
+    let declaration = skip_trivia(declaration)?;
+    let end = declaration
+        .find(|c| !is_ident_char(c))
+        .unwrap_or(declaration.len());
+    let (name, after) = declaration.split_at(end);
+    (!name.is_empty() && !after.starts_with('\\')).then_some((name, after))
 }
 
 /// A local file or `k6/x/` extension whose source replaces its import.
@@ -780,8 +973,10 @@ impl<'a> ImportedFile<'a> {
                     "inlined"
                 };
                 output.push_str(&format!("// {label}: {specifier}\n"));
-                output.push_str(&prepare_script_with_dir(&contents, self.path.parent()));
-                output.push('\n');
+                // Its own scope, so that only its exports reach the importing script.
+                output.push_str(";(function () {\n");
+                output.push_str(&prepare_module(&contents, self.path.parent(), "options"));
+                output.push_str("\n})();\n");
             }
             Err(e) if self.is_extension => {
                 output.push_str(&format!("// ERROR: extension {specifier} not found: {e}\n"))
@@ -814,40 +1009,46 @@ fn parse_import(source: &str) -> Option<ImportDeclaration<'_>> {
     if rest.starts_with(is_ident_char) {
         return None;
     }
-    let mut previous = "";
-    let mut in_braces = false;
-    let path = loop {
-        rest = skip_trivia(rest)?;
-        let first = rest.chars().next()?;
-        let token = match first {
-            '\'' | '"' => {
-                let literal = rest[1..].split(['\n', first]).next()?;
-                if !rest[1 + literal.len()..].starts_with(first) {
-                    return None;
-                }
-                &rest[..literal.len() + 2]
-            }
-            '{' | '}' | ',' | '*' => &rest[..1],
-            c if is_ident_char(c) => {
-                &rest[..rest.find(|c| !is_ident_char(c)).unwrap_or(rest.len())]
-            }
-            _ => return None,
-        };
-        rest = &rest[token.len()..];
-        match first {
-            '{' => in_braces = true,
-            '}' => in_braces = false,
-            // Inside braces a string is an export name: `{ 'a-b' as c }`.
-            '\'' | '"' if !in_braces => {
-                if !matches!(previous, "" | "from") {
-                    return None;
-                }
-                break &token[1..token.len() - 1];
-            }
-            _ => {}
+    let mut bindings = Vec::new();
+    let mut token = next_token(&mut rest)?;
+    if !is_string(token) {
+        let has_default = is_binding(token);
+        if has_default {
+            bindings.push(token);
+            token = next_token(&mut rest)?;
         }
-        previous = token;
-    };
+        if !has_default || token == "," {
+            if has_default {
+                token = next_token(&mut rest)?;
+            }
+            match token {
+                "*" => {
+                    if next_token(&mut rest)? != "as" {
+                        return None;
+                    }
+                    bindings.push(next_token(&mut rest)?);
+                }
+                "{" => parse_named_imports(&mut rest, &mut bindings)?,
+                _ => return None,
+            }
+            token = next_token(&mut rest)?;
+        }
+        if token != "from" {
+            return None;
+        }
+        token = next_token(&mut rest)?;
+        if !is_string(token) {
+            return None;
+        }
+    }
+    let path = &token[1..token.len() - 1];
+    let mut seen = std::collections::HashSet::new();
+    if !bindings
+        .iter()
+        .all(|name| is_binding(name) && seen.insert(name))
+    {
+        return None;
+    }
 
     let after_path = rest.trim_start_matches([' ', '\t', '\r']);
     if let Some(after) = after_path.strip_prefix(';') {
@@ -860,6 +1061,72 @@ fn parse_import(source: &str) -> Option<ImportDeclaration<'_>> {
         path,
         len: source.len() - rest.len(),
     })
+}
+
+/// Parse `a, b as c, 'd-e' as f }`, after the opening brace.
+fn parse_named_imports<'a>(rest: &mut &'a str, bindings: &mut Vec<&'a str>) -> Option<()> {
+    let mut token = next_token(rest)?;
+    while token != "}" {
+        let name = token;
+        if !is_string(name) && !name.starts_with(is_ident_char) {
+            return None;
+        }
+        token = next_token(rest)?;
+        // `as` can itself be imported, but is then followed by `,` or `}`.
+        let binding = if token == "as" {
+            let alias = next_token(rest)?;
+            token = next_token(rest)?;
+            alias
+        } else {
+            name
+        };
+        bindings.push(binding);
+        match token {
+            "," => token = next_token(rest)?,
+            "}" => {}
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+/// Take the next word, string or punctuator of an import declaration.
+fn next_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let source = skip_trivia(rest)?;
+    let first = source.chars().next()?;
+    let len = match first {
+        '\'' | '"' => {
+            let end = 1 + source[1..].find([first, '\n'])?;
+            if !source[end..].starts_with(first) {
+                return None;
+            }
+            end + 1
+        }
+        '{' | '}' | ',' | '*' => 1,
+        c if is_ident_char(c) => source.find(|c| !is_ident_char(c)).unwrap_or(source.len()),
+        _ => return None,
+    };
+    let (token, after) = source.split_at(len);
+    *rest = after;
+    Some(token)
+}
+
+fn is_string(token: &str) -> bool {
+    token.starts_with(['\'', '"'])
+}
+
+/// Whether a token can name an imported binding.
+fn is_binding(token: &str) -> bool {
+    #[rustfmt::skip]
+    const RESERVED: &[&str] = &[
+        "arguments", "await", "break", "case", "catch", "class", "const", "continue",
+        "debugger", "default", "delete", "do", "else", "enum", "eval", "export", "extends",
+        "false", "finally", "for", "function", "if", "implements", "import", "in",
+        "instanceof", "interface", "let", "new", "null", "package", "private", "protected",
+        "public", "return", "static", "super", "switch", "this", "throw", "true", "try",
+        "typeof", "var", "void", "while", "with", "yield",
+    ];
+    token.starts_with(|c: char| is_ident_char(c) && !c.is_numeric()) && !RESERVED.contains(&token)
 }
 
 /// Skip whitespace and comments. `None` if a block comment is not closed.
@@ -1081,7 +1348,7 @@ export function setup() {
         let output = prepare_script(input);
 
         assert!(output.contains("globalThis.__k6_default = function()"));
-        assert!(output.contains("globalThis.__k6_options"));
+        assert!(output.contains("const options = {"));
         assert!(output.contains("globalThis.setup = function setup()"));
         assert!(!output.contains("import "), "output: {output}");
     }
@@ -1558,6 +1825,9 @@ export default function() {}
             ("  import { a } from 'k6'; b();", "k6", " b();"),
             ("import{a}from\"k6\";b()", "k6", "b()"),
             ("import './setup.js';", "./setup.js", ""),
+            ("import {} from 'k6';", "k6", ""),
+            ("import from from 'k6';", "k6", ""),
+            ("import { as, default as b, } from 'k6';", "k6", ""),
             ("import * as k6 from 'k6'; b()", "k6", " b()"),
             ("import d, { 'a-b' as c } from 'k6'; b()", "k6", " b()"),
             (
@@ -1578,6 +1848,19 @@ export default function() {}
             "import a from 'k6' b()",
             "import a from 'k6",
             "important('k6');",
+            "import{sleep check}from'k6';",
+            "import { sleep, sleep } from 'k6';",
+            "import a, { b as a } from 'k6';",
+            "import a, * as a from 'k6';",
+            "import {,} from 'k6';",
+            "import { default } from 'k6';",
+            "import { 'a-b' } from 'k6';",
+            "import { a as 1b } from 'k6';",
+            "import { a from 'k6';",
+            "import a b from 'k6';",
+            "import a, from 'k6';",
+            "import * from 'k6';",
+            "import from 'k6';",
         ] {
             assert_eq!(parse_import(source), None, "{source}");
         }
@@ -1590,16 +1873,51 @@ export default function() {}
     }
 
     #[test]
-    fn exported_options_configure_the_run_and_stay_readable() {
-        for declaration in ["const options", "let options", "var  options"] {
-            let output = prepare_script(&format!("export {declaration} = {{ vus: 1 }};"));
-            assert_eq!(
-                output,
-                "globalThis.options = globalThis.__k6_options = { vus: 1 };\n"
-            );
+    fn reads_exported_options_after_init() {
+        for (script, expected) in [
+            ("export const options = { vus: 1 };", r#"{"vus":1}"#),
+            ("export var  options = { vus: 1 }, x = 2;", r#"{"vus":1}"#),
+            ("export let options; options = { vus: 1 };", r#"{"vus":1}"#),
+            (
+                "export let options = { vus: 1 };\noptions = { vus: 2 };",
+                r#"{"vus":2}"#,
+            ),
+            (
+                "export const options = { vus: 1 };\noptions.vus = 2;",
+                r#"{"vus":2}"#,
+            ),
+            (
+                "export const /* load */ options = { vus: 1 };",
+                r#"{"vus":1}"#,
+            ),
+            (
+                "export var options = options || { vus: 1 };",
+                r#"{"vus":1}"#,
+            ),
+            ("const options = { vus: 1 };", "{}"),
+            ("/*\nexport const options = { vus: 1 };\n*/", "{}"),
+            ("export const optionsFile = 'a';", "{}"),
+        ] {
+            let vu = QuickJsVu::new(0, &prepare_script(script), &[]).unwrap();
+            assert_eq!(vu.options().unwrap().to_string(), expected, "{script}");
         }
-        let output = prepare_script("export const optionsFile = 'a';");
-        assert_eq!(output, "globalThis.optionsFile = 'a';\n");
+        for script in [
+            "export const // load\noptions = { vus: 1 };",
+            "export const \\u006fptions = { vus: 1 };",
+            "export const opt\\u0069ons = { vus: 1 };",
+            "export const { options } = { options: { vus: 1 } };",
+        ] {
+            let vu = QuickJsVu::new(0, &prepare_script(script), &[]);
+            let error = vu.err().expect(script).to_string();
+            assert!(error.contains("script syntax error"), "{script}: {error}");
+        }
+        for script in [
+            "export const options = 5;",
+            "export const options = () => 1;",
+        ] {
+            let vu = QuickJsVu::new(0, &prepare_script(script), &[]).unwrap();
+            assert!(vu.options().is_err(), "{script}");
+        }
     }
 
     #[test]

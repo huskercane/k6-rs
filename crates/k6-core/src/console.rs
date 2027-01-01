@@ -62,6 +62,18 @@ pub struct ConsoleSink {
 }
 
 impl ConsoleSink {
+    /// A sink that drops every message.
+    pub fn discard() -> Self {
+        // Nothing receives, so every send fails.
+        let (tx, _) = mpsc::sync_channel(0);
+        Self {
+            queue: Some(Arc::new(Queue {
+                tx,
+                state: Arc::default(),
+            })),
+        }
+    }
+
     pub fn emit(&self, level: ConsoleLevel, mut message: String) {
         let truncated = message.len() > MAX_MESSAGE_BYTES;
         if truncated {

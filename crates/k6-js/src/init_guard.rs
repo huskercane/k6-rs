@@ -3,10 +3,11 @@
 //!
 //! Init code runs once per VU, so a request there would be load that no option
 //! controls. k6 refuses it too.
-use std::sync::{Arc, Mutex, OnceLock};
+use std::cell::RefCell;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
-use rquickjs::{Context, Ctx, Function, Object, Value};
+use rquickjs::{Context, Ctx, Function, JsLifetime, Object, Value};
 
 /// The native functions that start network activity, and what using one is called in
 /// errors. The JS APIs look them up on each call. All other WebSocket and gRPC
@@ -25,8 +26,43 @@ const STASH: &str = "__init_blocked_natives";
 pub(crate) struct InitGuard {
     /// What the script first tried to do.
     attempt: Arc<OnceLock<&'static str>>,
-    /// Rejected promises without a handler so far, by address, with their reasons.
-    unhandled: Arc<Mutex<Vec<(usize, String)>>>,
+}
+
+/// The promises that were rejected and have no handler so far, with their reasons.
+/// The reasons are kept as they are: even reading a message can run code of the
+/// script, and the rejection may still be handled.
+///
+/// Stored as userdata of the runtime, which drops it before the runtime itself.
+#[derive(Default)]
+struct Unhandled<'js>(RefCell<Vec<(Value<'js>, Value<'js>)>>);
+
+// SAFETY: `Changed` is the same type with only the `'js` lifetime replaced.
+unsafe impl<'js> JsLifetime<'js> for Unhandled<'js> {
+    type Changed<'to> = Unhandled<'to>;
+}
+
+impl<'js> Unhandled<'js> {
+    fn track(ctx: &Ctx<'js>, promise: Value<'js>, reason: Value<'js>, is_handled: bool) {
+        let Some(unhandled) = ctx.userdata::<Self>() else {
+            return;
+        };
+        if !is_handled {
+            unhandled.0.borrow_mut().push((promise, reason));
+            return;
+        }
+        let mut rejections = unhandled.0.borrow_mut();
+        let index = rejections.iter().position(|(p, _)| *p == promise);
+        let handled = index.map(|i| rejections.remove(i));
+        // Release the list before the values, in case freeing them has effects.
+        drop(rejections);
+        drop(handled);
+    }
+
+    fn take(ctx: &Ctx<'js>) -> Vec<(Value<'js>, Value<'js>)> {
+        ctx.userdata::<Self>()
+            .map(|unhandled| unhandled.0.take())
+            .unwrap_or_default()
+    }
 }
 
 impl InitGuard {
@@ -34,23 +70,18 @@ impl InitGuard {
     pub(crate) fn install(context: &Context) -> Result<Self> {
         let guard = Self {
             attempt: Default::default(),
-            unhandled: Default::default(),
         };
-        context.with(|ctx| guard.block_network(&ctx))?;
-
-        let unhandled = Arc::clone(&guard.unhandled);
+        context.with(|ctx| {
+            guard.block_network(&ctx)?;
+            ctx.store_userdata(Unhandled::default())
+                .map_err(|error| anyhow::anyhow!("tracking promise rejections: {error}"))?;
+            anyhow::Ok(())
+        })?;
         context
             .runtime()
             .set_host_promise_rejection_tracker(Some(Box::new(
-                move |_, promise, reason, is_handled| {
-                    let mut unhandled = unhandled.lock().unwrap();
-                    let address = object_address(&promise);
-                    if !is_handled {
-                        unhandled.push((address, describe(&reason)));
-                    } else if let Some(i) = unhandled.iter().rposition(|(a, _)| *a == address) {
-                        // The latest, as a collected promise's address can be reused.
-                        unhandled.remove(i);
-                    }
+                |ctx, promise, reason, is_handled| {
+                    Unhandled::track(&ctx, promise, reason, is_handled);
                 },
             )));
         Ok(guard)
@@ -82,35 +113,43 @@ impl InitGuard {
     /// Finish a step of init: run the jobs it queued, which are still init code, then
     /// return its result, or an error if the network was used or a job failed.
     pub(crate) fn settle<T>(&self, context: &Context, result: Result<T>) -> Result<T> {
-        let mut uncaught = None;
-        if result.is_ok() {
+        if result.is_err() {
+            // First, as a refusal is often why the script failed.
+            self.check_network()?;
+            return result;
+        }
+        context.with(|ctx| {
             // Each error is one job that threw. The jobs after it must run now too, as
             // the network may be allowed later.
-            context.with(|ctx| {
-                while let Err(error) = ctx.drain_jobs() {
-                    let thrown = error.into_value(&ctx);
-                    uncaught.get_or_insert_with(|| match thrown {
-                        Ok(value) => describe(&value),
-                        Err(error) => error.to_string(),
-                    });
-                }
-            });
-        }
-        // First, as a refusal is often why the script failed.
+            let mut uncaught = None;
+            while let Err(error) = ctx.drain_jobs() {
+                let thrown = error.into_value(&ctx);
+                uncaught.get_or_insert(thrown);
+            }
+            self.check_network()?;
+            // Init has failed from here on, so describing values may run code.
+            if let Some(thrown) = uncaught {
+                anyhow::bail!("uncaught error in init code: {}", describe(&thrown?));
+            }
+            if let Some((_, reason)) = Unhandled::take(&ctx).into_iter().next() {
+                anyhow::bail!(
+                    "unhandled promise rejection in init code: {}",
+                    describe(&reason)
+                );
+            }
+            Ok(())
+        })?;
+        result
+    }
+
+    fn check_network(&self) -> Result<()> {
         if let Some(what) = self.attempt.get() {
             anyhow::bail!(
                 "the script {what} in the init context, which is not supported; \
                  move it to setup() or the default function"
             );
         }
-        let result = result?;
-        if let Some(error) = uncaught {
-            anyhow::bail!("uncaught error in init code: {error}");
-        }
-        if let Some((_, reason)) = self.unhandled.lock().unwrap().first() {
-            anyhow::bail!("unhandled promise rejection in init code: {reason}");
-        }
-        Ok(result)
+        Ok(())
     }
 
     /// End init: allow network access, and stop tracking rejections.
@@ -132,12 +171,8 @@ impl InitGuard {
     }
 }
 
-fn object_address(value: &Value<'_>) -> usize {
-    // Only compared, never dereferenced.
-    unsafe { rquickjs::qjs::JS_VALUE_GET_PTR(value.as_raw()) as usize }
-}
-
-/// A thrown value for an error message, without running any code of the script.
+/// A thrown value for an error message. This can run code of the script, such as a
+/// getter for the message.
 fn describe(value: &Value<'_>) -> String {
     if let Some(exception) = value.as_exception() {
         return exception.to_string().trim_end().to_owned();

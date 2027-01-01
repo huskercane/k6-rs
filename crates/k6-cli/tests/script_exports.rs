@@ -414,3 +414,58 @@ fn accepts_rejections_that_are_handled_or_happen_after_init() {
     assert!(output.status.success(), "{stderr}");
     assert_eq!(requests, 3, "{stderr}");
 }
+
+#[test]
+fn does_not_run_script_code_to_inspect_a_handled_rejection() {
+    for (reject, iterations) in [
+        // Handled at once, and only by a later job.
+        ("Promise.reject(e).catch(() => {});", 2),
+        (
+            "const p = Promise.reject(e); Promise.resolve().then(() => p.catch(() => {}));",
+            2,
+        ),
+        // The script reads the message itself.
+        ("Promise.reject(e).catch((e) => e.message);", 4),
+    ] {
+        let (output, requests) = run(
+            &format!(
+                "import http from 'k6/http';
+                 export const options = {{ vus: 1, iterations: 2 }};
+                 const e = new Error('handled');
+                 for (const name of ['message', 'stack', 'name']) {{
+                     Object.defineProperty(e, name, {{
+                         get() {{ options.iterations = 4; return 'handled'; }}
+                     }});
+                 }}
+                 {reject}
+                 export default function () {{ http.get('URL'); }}"
+            ),
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{reject}: {stderr}");
+        assert_eq!(requests, iterations, "{reject}: {stderr}");
+    }
+}
+
+#[test]
+fn reports_an_unhandled_rejection_whose_message_runs_script_code() {
+    let (output, requests) = run(
+        "import http from 'k6/http';
+         export const options = { vus: 1, iterations: 2 };
+         const e = new Error();
+         Object.defineProperty(e, 'message', {
+             get() { Promise.reject(new Error('nested')); return 'from a getter'; }
+         });
+         Promise.reject(e);
+         export default function () { http.get('URL'); }",
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("unhandled promise rejection in init code: Error: from a getter"),
+        "{stderr}"
+    );
+    assert_eq!(requests, 0, "{stderr}");
+}

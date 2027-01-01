@@ -1734,7 +1734,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reqwest_requires_explicit_tls_opt_out_with_and_without_local_ips() {
+    async fn reqwest_always_verifies_tls_with_and_without_local_ips() {
         let url = start_tls_fixture().await;
         for local_ips in [vec![], vec!["127.0.0.1".to_string()]] {
             let mut config = TestConfig {
@@ -1752,8 +1752,10 @@ mod tests {
             assert!(strict.send(request()).await.is_err());
 
             config.insecure_skip_tls_verify = true;
-            let insecure = ReqwestHttpClient::from_config(&config).unwrap();
-            assert_eq!(insecure.send(request()).await.unwrap().status, 200);
+            let error = ReqwestHttpClient::from_config(&config)
+                .err()
+                .expect("must reject insecure TLS");
+            assert!(error.to_string().contains("insecureSkipTLSVerify"));
         }
     }
 

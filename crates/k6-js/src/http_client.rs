@@ -84,10 +84,6 @@ impl ReqwestHttpClient {
             }
         }
 
-        // Verification is on by default. Only the explicit k6 opt-out can
-        // disable it, for both the default client and source-bound clients.
-        builder = builder.danger_accept_invalid_certs(config.insecure_skip_tls_verify);
-
         // TLS version constraints
         if let Some(ref tls) = config.tls_version {
             if let Some(ref min) = tls.min {
@@ -121,6 +117,11 @@ impl ReqwestHttpClient {
 
     /// Create a client from the full test configuration.
     pub fn from_config(config: &TestConfig) -> Result<Self> {
+        if config.insecure_skip_tls_verify {
+            bail!(
+                "the reqwest backend requires certificate verification and does not support insecureSkipTLSVerify"
+            );
+        }
         let client = Self::client_builder(config).build()?;
 
         // Parse blacklist IPs into CIDR ranges
@@ -515,7 +516,6 @@ mod tests {
     fn from_config_with_options() {
         let mut config = TestConfig::default();
         config.no_connection_reuse = true;
-        config.insecure_skip_tls_verify = true;
         config.user_agent = Some("k6-rs/0.1.0".to_string());
         config.max_redirects = Some(5);
         config.http_debug = Some("full".to_string());

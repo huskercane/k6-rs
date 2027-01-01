@@ -335,7 +335,13 @@ fn invalid_thresholds_stop_the_run_before_setup() {
         "orders: ['count<5', 'foo<5']",
         "orders: [{ threshold: 'count<<1', abortOnFail: true }]",
         "orders: [{ abortOnFail: true }]",
-        "orders: [5]",
+        "orders: [null]",
+        "nosuch: null",
+        // Overflow. As infinity, this limit would always pass.
+        "orders: ['count<1e999']",
+        "orders: ['count<0x1p9999']",
+        "orders: ['count<1_']",
+        "lat: ['p(1e999)<1']",
         "orders: ['p(95)<1']",
         "depth: ['min<1']",
         "ok: ['value<1']",
@@ -363,10 +369,15 @@ fn valid_thresholds_need_no_samples() {
          lat: ['avg<5', 'min<5', 'max<5', 'med<5', 'p(0)<5', 'p(99.99)<5'],
          'orders{w:a:b}': ['count<5'], 'orders{w:\"\"}': ['count<5'],
          'orders{w:a,w:b}': ['count<5'],
+         iterations: ['count<1_000', 'count<0x1p2', 'count<Infinity', 'count>1e-999'],
+         'lat{w:a}': ['p(9_5)<5'], 'lat{w:b}': null,
+         'orders{w:c}': [{ threshold: 'count<5', abortOnFail: null, delayAbortEval: null }],
+         'orders{w:d}': [{ threshold: 'count<5', abortOnFail: true, delayAbortEval: 5 }],
+         'orders{w:e}': [{ threshold: 'count<5', abortOnFail: true, delayAbortEval: '-1s' }],
          http_reqs: ['count>=0'], http_req_failed: ['rate<1'], checks: ['rate>0.5'],
          'http_req_duration{status:200}': ['p(95)<5'], http_req_tls_handshaking: ['max<5'],
          data_sent: ['count>=0'], data_received: ['count>=0'], vus: ['value<5'],
-         vus_max: ['value<5'], iterations: ['count>0'], iteration_duration: ['avg<5000'],
+         vus_max: ['value<5'], iteration_duration: ['avg<5000'],
          dropped_iterations: ['count<5'], group_duration: ['avg<5'],
          ws_sessions: ['count>=0'], ws_msgs_sent: ['count>=0'],
          ws_msgs_received: ['count>=0'], ws_ping: ['avg<5'], ws_connecting: ['avg<5'],
@@ -378,9 +389,36 @@ fn valid_thresholds_need_no_samples() {
 
 #[test]
 fn no_thresholds_skips_validation() {
-    for thresholds in ["nosuch: ['count<1']", "orders: ['count<<1']"] {
+    for thresholds in [
+        "nosuch: ['count<1']",
+        "orders: ['count<<1']",
+        "orders: ['count<1e999']",
+        "orders: [{ abortOnFail: true }]",
+        "orders: [null]",
+    ] {
         let (code, log) = run_with_thresholds(thresholds, &["--no-thresholds"]);
         assert_eq!(code, Some(PASS), "{thresholds}: {log}");
         assert!(log.contains("VU_RAN"), "{log}");
+    }
+}
+
+/// Wrong types are errors in the options themselves, so the flag does not matter.
+#[test]
+fn threshold_fields_of_the_wrong_type_are_always_rejected() {
+    for thresholds in [
+        "orders: [5]",
+        "orders: 5",
+        "orders: [{ threshold: 5 }]",
+        // Ignoring this would let a run continue that should stop.
+        "orders: [{ threshold: 'count<5', abortOnFail: 'true' }]",
+        "orders: [{ threshold: 'count<5', abortOnFail: 1 }]",
+        "orders: [{ threshold: 'count<5', delayAbortEval: 'x' }]",
+        "orders: [{ threshold: 'count<5', delayAbortEval: true }]",
+    ] {
+        for args in [&[][..], &["--no-thresholds"]] {
+            let (code, log) = run_with_thresholds(thresholds, args);
+            assert_eq!(code, Some(104), "{thresholds} {args:?}: {log}");
+            assert!(!log.contains("VU_RAN"), "{thresholds}: {log}");
+        }
     }
 }

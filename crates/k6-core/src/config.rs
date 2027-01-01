@@ -441,6 +441,9 @@ pub fn parse_options(options: &Value) -> Result<TestConfig> {
 }
 
 fn parse_thresholds(value: &Value) -> Result<HashMap<String, Vec<crate::thresholds::Threshold>>> {
+    if value.is_null() {
+        return Ok(HashMap::new());
+    }
     let obj = value.as_object().context("thresholds must be an object")?;
 
     let mut thresholds = HashMap::new();
@@ -450,6 +453,8 @@ fn parse_thresholds(value: &Value) -> Result<HashMap<String, Vec<crate::threshol
                 .iter()
                 .map(|v| parse_one_threshold(name, v))
                 .collect::<Result<Vec<_>>>()?,
+            Value::Null => Vec::new(),
+            // k6 requires an array.
             Value::String(s) => vec![crate::thresholds::Threshold::from_expression(s.clone())],
             _ => bail!(
                 "threshold for {name} must be a string, array of strings, or array of objects"
@@ -460,47 +465,60 @@ fn parse_thresholds(value: &Value) -> Result<HashMap<String, Vec<crate::threshol
     Ok(thresholds)
 }
 
-/// CG-4: parse one entry in a threshold array. Accepts either:
-///   - a bare string `"p(95)<2000"` (legacy form, `abort_on_fail = false`)
-///   - an object `{ threshold: "...", abortOnFail: bool, delayAbortEval: "500ms" }`
-/// Object form matches upstream's `thresholdConfig` shape. `delayAbortEval`
-/// is parsed via the shared `parse_duration` so `'500ms'`, `'10s'`, `'1m30s'`
-/// all work; default is zero (immediate abort once the threshold first
-/// fails).
+/// CG-4: parse one entry in a threshold array: an expression such as `"p(95)<2000"`, or
+/// an object `{ threshold: "...", abortOnFail: bool, delayAbortEval: "500ms" }`.
+///
+/// Only wrong types are errors here, because they are errors in k6 even with
+/// `--no-thresholds`. A missing expression becomes an empty one, and
+/// [`crate::thresholds::validate`] rejects it if thresholds are enabled.
 fn parse_one_threshold(metric_name: &str, v: &Value) -> Result<crate::thresholds::Threshold> {
-    if let Some(s) = v.as_str() {
-        return Ok(crate::thresholds::Threshold::from_expression(s));
-    }
-    if let Some(obj) = v.as_object() {
-        let expression = obj
-            .get("threshold")
-            .and_then(Value::as_str)
-            .with_context(|| {
-                format!(
-                    "threshold object for {metric_name} missing required string field `threshold`"
-                )
-            })?
-            .to_string();
-        let abort_on_fail = obj
-            .get("abortOnFail")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let delay_abort_eval = match obj.get("delayAbortEval") {
-            None => std::time::Duration::ZERO,
-            Some(Value::String(s)) => parse_duration(s).with_context(|| {
+    let empty = serde_json::Map::new();
+    let obj = match v {
+        Value::String(s) => return Ok(crate::thresholds::Threshold::from_expression(s)),
+        Value::Null => &empty,
+        Value::Object(obj) => obj,
+        _ => bail!("threshold entry for {metric_name} must be a string or object, got {v}"),
+    };
+    let field = |name| obj.get(name).unwrap_or(&Value::Null);
+    let expected = |name: &str, kind: &str, value: &Value| {
+        anyhow::anyhow!("threshold for {metric_name}: {name} must be {kind}, got {value}")
+    };
+    let expression = match field("threshold") {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => return Err(expected("threshold", "a string", other)),
+    };
+    let abort_on_fail = match field("abortOnFail") {
+        Value::Null => false,
+        Value::Bool(abort) => *abort,
+        other => return Err(expected("abortOnFail", "a boolean", other)),
+    };
+    // As in k6, a number is in milliseconds, and a negative delay is no delay.
+    let delay_abort_eval = match field("delayAbortEval") {
+        Value::Null => std::time::Duration::ZERO,
+        Value::Number(ms) => {
+            let seconds = ms.as_f64().unwrap_or(0.0).max(0.0) / 1000.0;
+            std::time::Duration::try_from_secs_f64(seconds)
+                .with_context(|| format!("threshold for {metric_name}: delayAbortEval {ms}"))?
+        }
+        Value::String(s) => {
+            let magnitude = s.strip_prefix('-');
+            let delay = parse_duration(magnitude.unwrap_or(s)).with_context(|| {
                 format!("threshold for {metric_name}: invalid delayAbortEval {s:?}")
-            })?,
-            Some(other) => bail!(
-                "threshold for {metric_name}: delayAbortEval must be a duration string, got {other:?}"
-            ),
-        };
-        return Ok(crate::thresholds::Threshold {
-            expression,
-            abort_on_fail,
-            delay_abort_eval,
-        });
-    }
-    bail!("threshold entry for {metric_name} must be a string or object, got {v:?}")
+            })?;
+            if magnitude.is_some() {
+                std::time::Duration::ZERO
+            } else {
+                delay
+            }
+        }
+        other => return Err(expected("delayAbortEval", "a duration", other)),
+    };
+    Ok(crate::thresholds::Threshold {
+        expression,
+        abort_on_fail,
+        delay_abort_eval,
+    })
 }
 
 fn parse_scenarios(value: &Value) -> Result<HashMap<String, ScenarioConfig>> {
@@ -866,13 +884,35 @@ mod tests {
     }
 
     #[test]
-    fn parse_object_form_missing_threshold_field_errors() {
-        let opts = json!({
-            "thresholds": {
-                "checks": [{ "abortOnFail": true }]
-            }
-        });
-        assert!(parse_options(&opts).is_err());
+    fn a_missing_threshold_expression_is_left_to_validation() {
+        // --no-thresholds must be able to skip the error.
+        let opts = json!({ "thresholds": { "checks": [{ "abortOnFail": true }, null] } });
+        let config = parse_options(&opts).unwrap();
+        let expressions: Vec<_> = config.thresholds["checks"]
+            .iter()
+            .map(|t| (t.expression.as_str(), t.abort_on_fail))
+            .collect();
+        assert_eq!(expressions, [("", true), ("", false)]);
+    }
+
+    #[test]
+    fn delay_abort_eval_takes_numbers_and_negative_durations() {
+        for (delay, millis) in [
+            (json!(1500), 1500),
+            (json!("2s"), 2000),
+            (json!(-5), 0),
+            (json!("-1s"), 0),
+            (json!(null), 0),
+        ] {
+            let threshold = json!({ "threshold": "rate>0", "delayAbortEval": delay });
+            let config =
+                parse_options(&json!({ "thresholds": { "checks": [threshold] } })).unwrap();
+            assert_eq!(
+                config.thresholds["checks"][0].delay_abort_eval,
+                Duration::from_millis(millis),
+                "{delay}"
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::go_float;
 use crate::metrics::MetricsSnapshot;
 use crate::output::event_stream::MetricKind;
 use crate::selector::MetricSelector;
@@ -439,7 +440,7 @@ fn parse_condition(expr: &str) -> Option<ThresholdCondition> {
     let (stat_str, op, value_str) = parse_op(expr)?;
 
     let stat = parse_stat(stat_str.trim())?;
-    let value: f64 = value_str.trim().parse().ok()?;
+    let value = go_float::parse(value_str.trim())?;
 
     Some(ThresholdCondition { stat, op, value })
 }
@@ -476,7 +477,7 @@ fn parse_stat(s: &str) -> Option<ThresholdStat> {
         "value" => Some(ThresholdStat::Value),
         _ if s.starts_with("p(") && s.ends_with(')') => {
             let inner = &s[2..s.len() - 1];
-            let p: f64 = inner.parse().ok()?;
+            let p = go_float::parse(inner)?;
             (0.0..=100.0)
                 .contains(&p)
                 .then_some(ThresholdStat::Percentile(p))

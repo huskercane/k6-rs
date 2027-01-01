@@ -332,7 +332,7 @@ pub fn parse_options(options: &Value) -> Result<TestConfig> {
         ("batch", &mut config.batch),
         ("batchPerHost", &mut config.batch_per_host),
     ] {
-        if let Some(v) = obj.get(key) {
+        if let Some(v) = obj.get(key).filter(|value| !value.is_null()) {
             *limit = v
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
@@ -1022,6 +1022,10 @@ mod tests {
     fn parses_batch_limits() {
         let defaults = parse_options(&json!({})).unwrap();
         assert_eq!((defaults.batch, defaults.batch_per_host), (20, 6));
+        let unset = parse_options(&json!({"batch": null, "batchPerHost": null})).unwrap();
+        assert_eq!((unset.batch, unset.batch_per_host), (20, 6));
+        let zero = parse_options(&json!({"batch": 0, "batchPerHost": 0})).unwrap();
+        assert_eq!((zero.batch, zero.batch_per_host), (0, 0));
         let custom = parse_options(&json!({"batch": 8, "batchPerHost": 3})).unwrap();
         assert_eq!((custom.batch, custom.batch_per_host), (8, 3));
         assert!(parse_options(&json!({"batch": -1})).is_err());

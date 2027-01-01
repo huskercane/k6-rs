@@ -260,7 +260,12 @@ export default function() {
 
 #[tokio::test]
 async fn idle_pool_honors_script_limits() {
-    for option in ["batch: 1", "batchPerHost: 0"] {
+    for (option, expected) in [
+        ("batch: 1", 6),
+        ("batch: 0", 2),
+        ("batchPerHost: 0", 2),
+        ("batch: null, batchPerHost: null", 2),
+    ] {
         let connections = run(
             &format!(
                 r#"
@@ -275,7 +280,7 @@ export default function() {{
             0,
         )
         .await;
-        assert_eq!(connections.len(), 6, "{option}");
+        assert_eq!(connections.len(), expected, "{option}");
     }
 }
 

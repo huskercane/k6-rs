@@ -205,6 +205,23 @@ struct IdleLimits {
     per_vu: usize,
 }
 
+impl IdleLimits {
+    fn from_config(config: &TestConfig) -> Self {
+        // Keep zero intact for scheduling. Go's transport falls back to two
+        // idle connections per host. Keep our per-VU pool bounded as well.
+        Self {
+            per_route: match config.batch_per_host {
+                0 => 2,
+                limit => limit,
+            },
+            per_vu: match config.batch {
+                0 => 20,
+                limit => limit,
+            },
+        }
+    }
+}
+
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct IdleConnection {
@@ -242,9 +259,6 @@ impl IdlePool {
         ttl: Duration,
         limits: IdleLimits,
     ) {
-        if limits.per_route == 0 || limits.per_vu == 0 {
-            return;
-        }
         let mut idle = pool.lock().unwrap();
         idle.prune();
         let entries = &mut idle.entries;
@@ -347,10 +361,7 @@ impl HyperHttpClient {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             no_connection_reuse: config.no_connection_reuse,
             no_vu_connection_reuse: config.no_vu_connection_reuse,
-            idle_limits: IdleLimits {
-                per_route: config.batch_per_host,
-                per_vu: config.batch,
-            },
+            idle_limits: IdleLimits::from_config(config),
             user_agent_override,
             blacklist_ips,
             block_hostnames: config.block_hostnames.clone(),
@@ -1833,10 +1844,12 @@ mod tests {
 
     #[tokio::test]
     async fn pool_evicts_oldest_per_route_then_oldest_per_vu() {
-        let limits = IdleLimits {
-            per_route: 2,
-            per_vu: 4,
-        };
+        let limits = IdleLimits::from_config(&TestConfig {
+            batch_per_host: 0,
+            batch: 0,
+            ..TestConfig::default()
+        });
+        assert_eq!((limits.per_route, limits.per_vu), (2, 20));
         let pool = Arc::default();
         let mut peers = VecDeque::new();
         for _ in 0..=limits.per_route {

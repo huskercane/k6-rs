@@ -19,7 +19,6 @@ use crate::runtime;
 pub struct QuickJsVu {
     hook_cancel: Option<tokio_util::sync::CancellationToken>,
     ctx: JsContext,
-    rt: rquickjs::Runtime,
     vu_id: u32,
     iteration: u32,
     metrics: Option<BuiltinMetrics>,
@@ -78,12 +77,11 @@ impl QuickJsVu {
         })?;
 
         // Run pending jobs
-        runtime::drain_pending_jobs(&rt);
+        runtime::drain_pending_jobs(&ctx);
 
         Ok(Self {
             hook_cancel: None,
             ctx,
-            rt,
             vu_id,
             iteration: 0,
             metrics: None,
@@ -274,7 +272,7 @@ impl QuickJsVu {
             Ok::<_, anyhow::Error>(())
         })?;
 
-        runtime::drain_pending_jobs(&rt);
+        runtime::drain_pending_jobs(&ctx);
 
         // Disable open() in VU context (init is done)
         ctx.with(|ctx| {
@@ -284,7 +282,6 @@ impl QuickJsVu {
         Ok(Self {
             hook_cancel,
             ctx,
-            rt,
             vu_id,
             iteration: 0,
             metrics,
@@ -436,7 +433,7 @@ impl QuickJsVu {
             Ok(outputs)
         })?;
 
-        runtime::drain_pending_jobs(&self.rt);
+        runtime::drain_pending_jobs(&self.ctx);
         Ok(results)
     }
 
@@ -511,7 +508,7 @@ impl QuickJsVu {
             }
         })?;
 
-        runtime::drain_pending_jobs(&self.rt);
+        runtime::drain_pending_jobs(&self.ctx);
 
         // Store setup data as global for this VU
         if let Some(ref json) = result {
@@ -557,7 +554,7 @@ impl QuickJsVu {
             Ok(())
         })?;
 
-        runtime::drain_pending_jobs(&self.rt);
+        runtime::drain_pending_jobs(&self.ctx);
         Ok(())
     }
 }
@@ -611,7 +608,7 @@ impl QuickJsVu {
         })?;
 
         // Run any pending jobs
-        runtime::drain_pending_jobs(&self.rt);
+        runtime::drain_pending_jobs(&self.ctx);
 
         let duration = start.elapsed();
 

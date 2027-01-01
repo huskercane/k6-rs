@@ -18,7 +18,7 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 crossbeam-queue = "0.3"
-rquickjs = { version = "0.12.1", features = ["classes", "properties", "parallel", "futures"] }
+rquickjs = { version = "0.15.0", features = ["classes", "properties", "parallel", "futures"] }
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.13.4", features = ["rustls"], default-features = false }
 rustls = "0.23"
@@ -57,6 +57,11 @@ ctr = "0.10.1"
 pbkdf2 = "0.13.0"
 criterion = { version = "0.8.2", features = ["html_reports"] }
 axum = "0.8"
+
+# Unoptimized QuickJS 0.15 C frames exhaust the 256 KiB JS stack after
+# roughly 24 nested calls on macOS arm64. Keep the same stack cap in dev.
+[profile.dev.package.rquickjs-sys]
+opt-level = 1
 
 [profile.bench]
 debug = true

@@ -1571,7 +1571,7 @@ mod tests {
                 )
                 .unwrap();
             });
-            runtime::drain_pending_jobs(&rt);
+            runtime::drain_pending_jobs(&ctx);
             ctx.with(|ctx| {
                 let status: i32 = ctx.globals().get("__async_status").unwrap();
                 let ok: bool = ctx.globals().get("__async_body_ok").unwrap();

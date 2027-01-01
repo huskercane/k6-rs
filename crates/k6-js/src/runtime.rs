@@ -36,9 +36,11 @@ pub fn create_context(runtime: &Runtime) -> Result<JsContext> {
     Ok(ctx)
 }
 
-/// Run pending jobs on a runtime until there are none left.
-pub fn drain_pending_jobs(runtime: &Runtime) {
-    while runtime.execute_pending_job().is_ok_and(|more| more) {}
+/// Drain the context's runtime queue, stopping at the first thrown job as before.
+pub fn drain_pending_jobs(context: &JsContext) {
+    context.with(|ctx| {
+        let _ = ctx.drain_jobs();
+    });
 }
 
 #[cfg(test)]

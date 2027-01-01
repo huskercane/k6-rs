@@ -7,7 +7,9 @@ use k6_core::backpressure::Backpressure;
 use k6_core::metrics::BuiltinMetrics;
 use k6_core::traits::{HttpClient, HttpMethod, HttpRequest, HttpResponse, ResponseBody, Timings};
 
-use crate::vu_sched::{AsyncMeta, BatchLimits, HostOp, OpDone, Shared, YielderPtr};
+use crate::vu_sched::{
+    AsyncMeta, BatchLimits, HostOp, OpDone, Shared, YielderPtr, run_batch_to_end,
+};
 
 pub(crate) enum ResponseCallback {
     Default,
@@ -179,15 +181,24 @@ pub(crate) fn classify_error(err: &anyhow::Error) -> u32 {
 
 /// Register the k6 `http` object with get/post methods.
 ///
-/// HTTP requests bridge through `Handle::block_on` to the async `HttpClient`.
-/// The backpressure semaphore is acquired before sending.
+/// HTTP requests bridge through `Handle::block_on` to the async `HttpClient`, so
+/// the script must not run on a thread that is driving the runtime.
+/// The backpressure semaphore is acquired before sending, except by `http.batch`,
+/// which has its own limits.
 pub fn register<C: HttpClient + 'static>(
     ctx: &Ctx<'_>,
     handle: tokio::runtime::Handle,
     client: Arc<C>,
     backpressure: Backpressure,
 ) -> Result<()> {
-    register_with_metrics(ctx, handle, client, backpressure, None)
+    register_with_metrics(
+        ctx,
+        handle,
+        client,
+        backpressure,
+        None,
+        BatchLimits::default(),
+    )
 }
 
 /// Register HTTP with optional metrics collection.
@@ -197,6 +208,7 @@ pub fn register_with_metrics<C: HttpClient + 'static>(
     client: Arc<C>,
     backpressure: Backpressure,
     metrics: Option<BuiltinMetrics>,
+    batch_limits: BatchLimits,
 ) -> Result<()> {
     // Register the low-level Rust function for HTTP requests
     {
@@ -244,9 +256,71 @@ pub fn register_with_metrics<C: HttpClient + 'static>(
         )?;
     }
 
+    register_http_batch(ctx, metrics, move |requests| {
+        handle.block_on(run_batch_to_end(requests, batch_limits, &client))
+    })?;
+
     // JS wrapper with cookie jar and response helpers
     register_http_object(ctx)?;
 
+    Ok(())
+}
+
+/// Register the native `__http_batch` behind `http.batch`. It takes an array of
+/// prepped request tuples and returns the raw responses in input order (the JS
+/// wrapper applies `__wrap_response`).
+///
+/// `run` waits for the whole batch and returns the results in input order. It is
+/// the only difference between a coroutine VU, which yields, and a lifecycle hook,
+/// which blocks its thread.
+fn register_http_batch(
+    ctx: &Ctx<'_>,
+    metrics: Option<BuiltinMetrics>,
+    run: impl Fn(Vec<HttpRequest>) -> Vec<Result<HttpResponse>> + 'static,
+) -> Result<()> {
+    ctx.globals().set(
+        "__http_batch",
+        Function::new(
+            ctx.clone(),
+            move |prepped: Array<'_>| -> rquickjs::Result<Vec<JsHttpResponse>> {
+                // Read the JS Values into owned data before `run`: none may be held
+                // across a coroutine suspension.
+                let mut requests = Vec::with_capacity(prepped.len());
+                let mut metas = Vec::with_capacity(prepped.len());
+                for i in 0..prepped.len() {
+                    let t: Array = prepped.get(i)?;
+                    let method: String = t.get(0)?;
+                    let url: String = t.get(1)?;
+                    let body: Value = t.get(2)?;
+                    let headers: Value = t.get(3)?;
+                    let timeout_ms: f64 = t.get(4)?;
+                    let tags: Value = t.get(5)?;
+                    let callback: Value = t.get(6)?;
+                    requests.push(build_http_request(
+                        &method, url, &body, &headers, timeout_ms,
+                    ));
+                    metas.push((
+                        method,
+                        object_entries_to_pairs(&tags),
+                        parse_response_callback(&callback),
+                    ));
+                }
+                Ok(run(requests)
+                    .into_iter()
+                    .zip(metas)
+                    .map(|(result, (method, user_tags, callback))| {
+                        finish_http_response(
+                            result,
+                            &method,
+                            user_tags,
+                            &callback,
+                            metrics.as_ref(),
+                        )
+                    })
+                    .collect())
+            },
+        )?,
+    )?;
     Ok(())
 }
 
@@ -609,35 +683,29 @@ fn register_http_object(ctx: &Ctx<'_>) -> Result<()> {
                 return __http.request('OPTIONS', url, body, params);
             },
             batch: function(requests) {
-                // requests can be array or object
-                if (Array.isArray(requests)) {
-                    return requests.map(function(req) {
-                        return __http._parseBatchReq(req);
-                    });
-                }
-                const results = {};
-                for (const key in requests) {
-                    results[key] = __http._parseBatchReq(requests[key]);
-                }
-                return results;
+                // Array input -> array output. Object input -> object output
+                // keyed the same (upstream parity: responses.a.status).
+                const isArray = Array.isArray(requests);
+                const keys = isArray ? null : Object.keys(requests);
+                const list = isArray ? requests : keys.map(function(k) { return requests[k]; });
+                const raws = __http_batch(list.map(__http._prepBatchReq)).map(__wrap_response);
+                if (isArray) return raws;
+                const out = {};
+                for (let i = 0; i < keys.length; i++) out[keys[i]] = raws[i];
+                return out;
             },
-            _parseBatchReq: function(req) {
+            _prepBatchReq: function(req) {
                 // String URL → GET
                 if (typeof req === 'string') {
-                    return __http.get(req);
+                    return __http._prep('GET', req, null, undefined);
                 }
                 // Array: [method, url, body?, params?]
                 if (Array.isArray(req)) {
-                    return __http.request(req[0], req[1], req[2] || null, req[3]);
+                    return __http._prep(req[0], req[1], req[2] || null, req[3]);
                 }
                 // Object: { method, url, body?, params? }
                 if (typeof req === 'object' && req !== null) {
-                    return __http.request(
-                        req.method || 'GET',
-                        req.url,
-                        req.body || null,
-                        req.params
-                    );
+                    return __http._prep(req.method || 'GET', req.url, req.body || null, req.params);
                 }
                 throw new Error('Invalid batch request format');
             },
@@ -769,48 +837,16 @@ pub(crate) fn register_yielding_http(
         )?,
     )?;
 
-    // http.batch: a SYNCHRONOUS host fn that runs N requests CONCURRENTLY, within
-    // the script's batch/batchPerHost limits. It takes an array of prepped request
-    // tuples and yields AwaitAll — neither AwaitOne (serializes) nor asyncRequest
-    // (returns a promise). Returns the raw responses in input order (the JS wrapper
-    // applies __wrap_response).
-    {
-        let metrics = metrics.clone();
-        ctx.globals().set(
-            "__http_batch",
-            Function::new(ctx.clone(), move |prepped: Array<'_>| -> rquickjs::Result<Vec<JsHttpResponse>> {
-                let mut requests = Vec::with_capacity(prepped.len());
-                // Per-request finishing meta kept on the coroutine stack across the yield.
-                let mut metas: Vec<(String, Vec<(String, String)>, ResponseCallback)> = Vec::with_capacity(prepped.len());
-                for i in 0..prepped.len() {
-                    let t: Array = prepped.get(i)?;
-                    let method: String = t.get(0)?;
-                    let url: String = t.get(1)?;
-                    let body: Value = t.get(2)?;
-                    let headers: Value = t.get(3)?;
-                    let timeout_ms: f64 = t.get(4)?;
-                    let tags: Value = t.get(5)?;
-                    let cb: Value = t.get(6)?;
-                    requests.push(build_http_request(&method, url, &body, &headers, timeout_ms));
-                    metas.push((method, object_entries_to_pairs(&tags), parse_response_callback(&cb)));
-                }
-                let results = yp.await_all(requests, batch_limits);
-                // Owned Vec<JsHttpResponse> -> JS array via IntoJs (no 'js borrow
-                // across the yield, and no closure-lifetime unification).
-                let mut out = Vec::with_capacity(metas.len());
-                for (result, (method, user_tags, response_callback)) in results.into_iter().zip(metas) {
-                    out.push(finish_http_response(result, &method, user_tags, &response_callback, metrics.as_ref()));
-                }
-                Ok(out)
-            })?,
-        )?;
-    }
+    // http.batch: YIELD the coroutine until every request is done.
+    register_http_batch(ctx, metrics, move |requests| {
+        yp.await_all(requests, batch_limits)
+    })?;
 
     register_http_object(ctx)?;
 
-    // Override the stub asyncRequest + serial batch with the concurrent ones.
-    // Both reuse __http._prep (cookie jar both directions) and __wrap_response
-    // (parity: res.json()/.cookies).
+    // Override the stub asyncRequest with the concurrent one. It reuses
+    // __http._prep (cookie jar both directions) and __wrap_response (parity:
+    // res.json()/.cookies).
     ctx.eval::<(), _>(
         r#"
         globalThis.http.asyncRequest = function (method, url, body, params) {
@@ -819,24 +855,6 @@ pub(crate) fn register_yielding_http(
             return new Promise(function (resolve) {
                 globalThis.__resolvers[id] = function (raw) { resolve(__wrap_response(raw)); };
             });
-        };
-        globalThis.http.batch = function (requests) {
-            var http = globalThis.http;
-            var isArray = Array.isArray(requests);
-            var keys = isArray ? null : Object.keys(requests);
-            var list = isArray ? requests : keys.map(function (k) { return requests[k]; });
-            var preps = list.map(function (req) {
-                if (typeof req === 'string') return http._prep('GET', req, null, undefined);
-                if (Array.isArray(req)) return http._prep(req[0], req[1], req[2] || null, req[3]);
-                return http._prep(req.method || 'GET', req.url, req.body || null, req.params);
-            });
-            var raws = __http_batch(preps).map(__wrap_response);
-            if (isArray) return raws;
-            // Object input -> object output keyed the same (upstream parity):
-            // responses.a.status must work, not responses[0].status.
-            var out = {};
-            for (var i = 0; i < keys.length; i++) out[keys[i]] = raws[i];
-            return out;
         };
     "#,
     )?;
@@ -1794,7 +1812,8 @@ mod tests {
             let client = Arc::new(MockHttpClient::new(200, ""));
             let bp = Backpressure::new(10);
             ctx.with(|ctx| {
-                register_with_metrics(&ctx, handle, client, bp, Some(mh)).unwrap();
+                register_with_metrics(&ctx, handle, client, bp, Some(mh), BatchLimits::default())
+                    .unwrap();
                 let _: i32 = ctx.eval("http.get('http://example.com').status").unwrap();
             });
         })
@@ -1835,7 +1854,8 @@ mod tests {
             let client = Arc::new(MockHttpClient::new(500, ""));
             let bp = Backpressure::new(10);
             ctx.with(|ctx| {
-                register_with_metrics(&ctx, handle, client, bp, Some(mh)).unwrap();
+                register_with_metrics(&ctx, handle, client, bp, Some(mh), BatchLimits::default())
+                    .unwrap();
                 let _: i32 = ctx.eval("http.get('http://example.com').status").unwrap();
             });
         })
@@ -1885,7 +1905,15 @@ mod tests {
                 let client = Arc::new(MockHttpClient::new(status_v, ""));
                 let bp = Backpressure::new(10);
                 ctx.with(|ctx| {
-                    register_with_metrics(&ctx, handle, client, bp, Some(mh)).unwrap();
+                    register_with_metrics(
+                        &ctx,
+                        handle,
+                        client,
+                        bp,
+                        Some(mh),
+                        BatchLimits::default(),
+                    )
+                    .unwrap();
                     let _: i32 = ctx.eval("http.get('http://example.com').status").unwrap();
                 });
             })
@@ -1983,7 +2011,8 @@ mod tests {
             let client = Arc::new(MockHttpClient::new(302, ""));
             let bp = Backpressure::new(10);
             ctx.with(|ctx| {
-                register_with_metrics(&ctx, handle, client, bp, Some(mh)).unwrap();
+                register_with_metrics(&ctx, handle, client, bp, Some(mh), BatchLimits::default())
+                    .unwrap();
                 let _: i32 = ctx
                     .eval(
                         r#"
@@ -2018,7 +2047,8 @@ mod tests {
             let client = Arc::new(MockHttpClient::new(500, ""));
             let bp = Backpressure::new(10);
             ctx.with(|ctx| {
-                register_with_metrics(&ctx, handle, client, bp, Some(mh)).unwrap();
+                register_with_metrics(&ctx, handle, client, bp, Some(mh), BatchLimits::default())
+                    .unwrap();
                 let _: i32 = ctx
                     .eval(
                         r#"
@@ -2057,7 +2087,8 @@ mod tests {
             let client = Arc::new(FailingHttpClient);
             let bp = Backpressure::new(10);
             ctx.with(|ctx| {
-                register_with_metrics(&ctx, handle, client, bp, Some(mh)).unwrap();
+                register_with_metrics(&ctx, handle, client, bp, Some(mh), BatchLimits::default())
+                    .unwrap();
                 // The script must not throw — http.get returns an error
                 // response object, not a JS exception.
                 let status: i32 = ctx.eval("http.get('http://example.com').status").unwrap();

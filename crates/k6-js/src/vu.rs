@@ -10,6 +10,7 @@ use k6_core::metrics::BuiltinMetrics;
 use k6_core::traits::HttpClient;
 
 use crate::runtime;
+use crate::vu_sched::BatchLimits;
 
 /// A virtual user backed by a QuickJS JS context.
 ///
@@ -149,10 +150,14 @@ impl QuickJsVu {
             metrics,
             script_dir,
             None,
+            BatchLimits::default(),
         )
     }
 
     /// Create a new VU with all options including console output redirection.
+    ///
+    /// `sleep`, HTTP, WebSocket and gRPC calls block on `handle`, so neither this
+    /// nor the hooks may run on a thread that is driving the runtime.
     pub fn new_full_with_console<C: HttpClient + 'static>(
         vu_id: u32,
         script: &str,
@@ -163,6 +168,7 @@ impl QuickJsVu {
         metrics: Option<BuiltinMetrics>,
         script_dir: Option<PathBuf>,
         console_output: Option<k6_core::console::ConsoleSink>,
+        batch_limits: BatchLimits,
     ) -> Result<Self> {
         Self::new_full_with_control(
             vu_id,
@@ -174,6 +180,7 @@ impl QuickJsVu {
             metrics,
             script_dir,
             console_output,
+            batch_limits,
             None,
         )
     }
@@ -188,6 +195,7 @@ impl QuickJsVu {
         metrics: Option<BuiltinMetrics>,
         script_dir: Option<PathBuf>,
         console_output: Option<k6_core::console::ConsoleSink>,
+        batch_limits: BatchLimits,
         control: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<Self> {
         let hook_cancel = control.clone();
@@ -239,6 +247,7 @@ impl QuickJsVu {
                 client,
                 backpressure,
                 metrics.clone(),
+                batch_limits,
             )?;
             crate::api::check::register_with_metrics(&ctx, metrics.clone())?;
             crate::api::check::register_group_with_metrics(&ctx, metrics.clone())?;

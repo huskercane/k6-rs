@@ -50,6 +50,7 @@ impl<C: HttpClient + 'static> Lifecycle for JsLifecycle<C> {
                     Some(metrics),
                     spec.script_dir,
                     spec.console,
+                    spec.batch_limits,
                     Some(cancel),
                 )?;
                 if setup {

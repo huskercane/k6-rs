@@ -505,6 +505,7 @@ async fn run_test(
                 script_dir: script_dir.clone(),
                 env: env_vars.clone(),
                 console: console_output.clone(),
+                batch_limits: BatchLimits::from(&test_config),
                 ..Default::default()
             },
             client: client.clone(),
@@ -544,6 +545,25 @@ async fn run_test(
 
     let test_start = std::time::Instant::now();
 
+    // setup(), teardown() and handleSummary() each run once, in their own context.
+    // Its sleep, HTTP, WebSocket and gRPC calls block on the runtime, which panics
+    // on a thread that is driving it, as this one is. Create and use the context
+    // only inside `block_in_place`.
+    let hook_vu = || {
+        QuickJsVu::new_full_with_console(
+            0,
+            &script,
+            &env_vars,
+            handle.clone(),
+            Arc::clone(&client),
+            Backpressure::new(1),
+            Some(metrics.clone()),
+            script_dir.clone(),
+            console_output.clone(),
+            BatchLimits::from(&test_config),
+        )
+    };
+
     // Run setup() if the script defines it (unless --no-setup)
     let setup_data = if !started || cli.no_setup {
         control.as_ref().and_then(|c| c.setup_data())
@@ -555,25 +575,15 @@ async fn run_test(
             Err(error) => return Err(error),
         }
     } else {
-        let bp = Backpressure::new(1);
-        let mut setup_vu = QuickJsVu::new_full_with_console(
-            0,
-            &script,
-            &env_vars,
-            handle.clone(),
-            Arc::clone(&client),
-            bp,
-            Some(metrics.clone()),
-            script_dir.clone(),
-            console_output.clone(),
-        )?;
-
-        if setup_vu.has_setup() {
-            eprintln!("  running setup()...");
-            setup_vu.run_setup()?
-        } else {
-            None
-        }
+        tokio::task::block_in_place(|| {
+            let mut setup_vu = hook_vu()?;
+            if setup_vu.has_setup() {
+                eprintln!("  running setup()...");
+                setup_vu.run_setup()
+            } else {
+                Ok(None)
+            }
+        })?
     };
 
     // VUs are now built inside the coroutine executors (k6_js::pool) from a
@@ -937,26 +947,17 @@ async fn run_test(
         control.phase(8);
         control.hook(false).await?;
     } else if started && !cli.no_teardown {
-        let bp = Backpressure::new(1);
-        let mut teardown_vu = QuickJsVu::new_full_with_console(
-            0,
-            &script,
-            &env_vars,
-            handle.clone(),
-            Arc::clone(&client),
-            bp,
-            Some(metrics.clone()),
-            script_dir.clone(),
-            console_output.clone(),
-        )?;
-
-        if teardown_vu.has_teardown() {
-            eprintln!("  running teardown()...");
-            if let Some(ref data) = setup_data {
-                teardown_vu.set_setup_data(data)?;
+        tokio::task::block_in_place(|| {
+            let mut teardown_vu = hook_vu()?;
+            if teardown_vu.has_teardown() {
+                eprintln!("  running teardown()...");
+                if let Some(ref data) = setup_data {
+                    teardown_vu.set_setup_data(data)?;
+                }
+                teardown_vu.run_teardown()?;
             }
-            teardown_vu.run_teardown()?;
-        }
+            anyhow::Ok(())
+        })?;
     }
 
     if let Some(control) = &control {
@@ -1004,20 +1005,8 @@ async fn run_test(
     if !cli.no_summary {
         // Try handleSummary() if defined, else use default summary
         let mut used_handle_summary = false;
-        {
-            let bp = Backpressure::new(1);
-            let mut summary_vu = QuickJsVu::new_full_with_console(
-                0,
-                &script,
-                &env_vars,
-                handle.clone(),
-                Arc::clone(&client),
-                bp,
-                Some(metrics.clone()),
-                script_dir.clone(),
-                console_output.clone(),
-            )?;
-
+        tokio::task::block_in_place(|| {
+            let mut summary_vu = hook_vu()?;
             if summary_vu.has_handle_summary() {
                 let summary_data = k6_core::summary::build_summary_data(
                     &snapshot,
@@ -1045,7 +1034,8 @@ async fn run_test(
                     }
                 }
             }
-        }
+            anyhow::Ok(())
+        })?;
 
         if !used_handle_summary {
             eprintln!();

@@ -1,0 +1,22 @@
+name: Feature request
+description: Describe a workload or workflow that k6-rs could support better.
+title: "[Feature] "
+body:
+  - type: textarea
+    id: workload
+    attributes:
+      label: What are you trying to do?
+      description: Describe your test and what is missing. Keep private endpoints, credentials, and data out of this public issue.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What would success look like?
+      description: A short example of a command, script, or expected output helps. Link to any related k6 documentation.
+    validations:
+      required: true
+  - type: textarea
+    id: workaround
+    attributes:
+      label: How do you handle this today?

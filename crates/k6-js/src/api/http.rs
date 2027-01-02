@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -117,12 +118,18 @@ impl<'js> ResponseParts<'js> {
             prototype: Object::new(ctx.clone())?
                 .get_prototype()
                 .expect("plain objects have a prototype"),
-            lazy_headers: LazyProperty::new(ctx, "headers", |ctx, _, unread| {
-                build_headers_obj(ctx, &unread.headers)
-            })?,
-            lazy_timings: LazyProperty::new(ctx, "timings", |ctx, parts, unread| {
-                build_timings_obj(ctx, parts, &unread.timings)
-            })?,
+            lazy_headers: LazyProperty::new(
+                ctx,
+                "headers",
+                |lazy| &lazy.headers,
+                |ctx, _, headers| build_headers_obj(ctx, headers),
+            )?,
+            lazy_timings: LazyProperty::new(
+                ctx,
+                "timings",
+                |lazy| &lazy.timings,
+                build_timings_obj,
+            )?,
             json_method,
             html_method,
             no_cookies,
@@ -132,21 +139,39 @@ impl<'js> ResponseParts<'js> {
 
 /// The parts of a response that become JS objects when the script first reads them.
 /// Most scripts never do, and building them costs more than all the other properties.
-struct UnreadParts {
-    headers: Vec<(String, String)>,
-    timings: Timings,
+struct LazyParts<'js> {
+    headers: RefCell<LazyPart<'js, Vec<(String, String)>>>,
+    timings: RefCell<LazyPart<'js, Timings>>,
 }
 
-// SAFETY: `UnreadParts` holds no JS values, so it has no lifetime to change.
-unsafe impl<'js> JsLifetime<'js> for UnreadParts {
-    type Changed<'to> = UnreadParts;
+/// Holds the data of a part only until it is read: a script can keep many responses,
+/// and native data does not count towards the heap limit of its VU.
+enum LazyPart<'js, T> {
+    Unread(T),
+    /// The property of the response holds the value, if the script did not delete it.
+    InProperty,
+    /// The script froze the response before reading the part, so the property cannot
+    /// hold the value.
+    Frozen(Object<'js>),
 }
 
-impl<'js> Trace<'js> for UnreadParts {
-    fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
+// SAFETY: as for `ResponseParts`, the only lifetime is that of the context.
+unsafe impl<'js> JsLifetime<'js> for LazyParts<'js> {
+    type Changed<'to> = LazyParts<'to>;
 }
 
-impl<'js> JsClass<'js> for UnreadParts {
+impl<'js> Trace<'js> for LazyParts<'js> {
+    fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        if let LazyPart::Frozen(value) = &*self.headers.borrow() {
+            value.trace(tracer);
+        }
+        if let LazyPart::Frozen(value) = &*self.timings.borrow() {
+            value.trace(tracer);
+        }
+    }
+}
+
+impl<'js> JsClass<'js> for LazyParts<'js> {
     const NAME: &'static str = "Object";
     type Mutable = Readable;
 
@@ -165,35 +190,52 @@ struct LazyProperty<'js> {
 }
 
 impl<'js> LazyProperty<'js> {
-    fn new(
+    fn new<T: 'static>(
         ctx: &Ctx<'js>,
         name: &'static str,
-        build: for<'a> fn(
-            &Ctx<'a>,
-            &ResponseParts<'a>,
-            &UnreadParts,
-        ) -> rquickjs::Result<Object<'a>>,
+        part: for<'a, 'b> fn(&'b LazyParts<'a>) -> &'b RefCell<LazyPart<'a, T>>,
+        build: for<'a> fn(&Ctx<'a>, &ResponseParts<'a>, &T) -> rquickjs::Result<Object<'a>>,
     ) -> rquickjs::Result<Self> {
         let getter = move |ctx: Ctx<'js>, this: This<Object<'js>>| {
             // `this` is not the response itself if the script derived an object from it.
             let mut owner = Some(this.0);
             while let Some(object) = owner {
-                let Some(unread) = object.as_class::<UnreadParts>() else {
+                let Some(lazy) = object.as_class::<LazyParts>() else {
                     owner = object.get_prototype();
                     continue;
                 };
-                let parts = response_parts(&ctx);
-                let value = build(&ctx, &parts, &unread.borrow())?.into_value();
-                if define_data_property(&object, name, value.clone()).is_err() {
-                    // The script froze the response, so it stays lazy.
+                let lazy = lazy.borrow();
+                let part = part(&lazy);
+                // Taken out, so that the cell is not borrowed while JS code can run.
+                let data = match part.replace(LazyPart::InProperty) {
+                    LazyPart::Unread(data) => data,
+                    LazyPart::InProperty => break,
+                    LazyPart::Frozen(value) => {
+                        part.replace(LazyPart::Frozen(value.clone()));
+                        return Ok(value.into_value());
+                    }
+                };
+                let value = match build(&ctx, &response_parts(&ctx), &data) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        part.replace(LazyPart::Unread(data));
+                        return Err(error);
+                    }
+                };
+                if define_data_property(&object, name, value.clone().into_value()).is_err() {
                     ctx.catch();
+                    part.replace(LazyPart::Frozen(value.clone()));
                 }
-                return Ok(value);
+                return Ok(value.into_value());
             }
             Ok::<_, rquickjs::Error>(Value::new_undefined(ctx))
         };
         let setter = move |this: This<Object<'js>>, value: Value<'js>| {
-            define_data_property(&this.0, name, value)
+            define_data_property(&this.0, name, value)?;
+            if let Some(lazy) = this.0.as_class::<LazyParts>() {
+                part(&lazy.borrow()).replace(LazyPart::InProperty);
+            }
+            Ok::<_, rquickjs::Error>(())
         };
         Ok(Self {
             getter: Function::new(ctx.clone(), getter)?,
@@ -243,11 +285,11 @@ impl<'js> IntoJs<'js> for JsHttpResponse {
     fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
         let parts = response_parts(ctx);
         let sets_cookies = self.headers.iter().any(|(name, _)| name == "set-cookie");
-        let unread = UnreadParts {
-            headers: self.headers,
-            timings: self.timings,
+        let lazy = LazyParts {
+            headers: RefCell::new(LazyPart::Unread(self.headers)),
+            timings: RefCell::new(LazyPart::Unread(self.timings)),
         };
-        let obj = Class::instance_proto(unread, parts.prototype.clone())?.into_inner();
+        let obj = Class::instance_proto(lazy, parts.prototype.clone())?.into_inner();
 
         // `Atom::clone` is a refcount bump; `set` consumes that reference.
         obj.set(parts.status.clone(), self.status)?;

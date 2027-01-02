@@ -808,7 +808,7 @@ async fn run_test(
                 } => {
                     let nv = max_vus.unwrap_or(*pre_allocated_vus) as usize;
                     let bp = Backpressure::from_vus(nv);
-                    let curve = ArrivalCurve::new(*start_rate as f64, stages, *time_unit);
+                    let curve = ArrivalCurve::new(*start_rate, stages, *time_unit);
                     let (client, metrics, cancel) =
                         (Arc::clone(&client), metrics.clone(), cancel.clone());
                     tokio::task::spawn_blocking(move || {

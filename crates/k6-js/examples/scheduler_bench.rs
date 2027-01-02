@@ -60,7 +60,9 @@ impl HttpClient for Recorder {
 
 /// CPU time and context switches of this process so far. On an idle machine, a
 /// switch is a thread that had nothing left to do, so this counts wakeups.
-fn usage() -> (Duration, i64) {
+/// `None` where this is not implemented.
+#[cfg(unix)]
+fn usage() -> Option<(Duration, i64)> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `usage` is valid for writes, and all-zero is a valid `rusage`.
     let usage = unsafe {
@@ -74,7 +76,12 @@ fn usage() -> (Duration, i64) {
     let switches = usage.ru_nvcsw as i64;
     #[cfg(target_os = "macos")]
     let switches = macos_switches();
-    (time(usage.ru_utime) + time(usage.ru_stime), switches)
+    Some((time(usage.ru_utime) + time(usage.ru_stime), switches))
+}
+
+#[cfg(not(unix))]
+fn usage() -> Option<(Duration, i64)> {
+    None
 }
 
 /// `getrusage` always reports zero context switches on macOS.
@@ -164,7 +171,8 @@ fn main() {
         "changing" => {
             let half = (WARMUP + window) / 2;
             let stages = [stage(half, 500), stage(half, 0), stage(long, 0)];
-            Some(ArrivalCurve::new(0.0, &stages, second))
+            // Zero. Older versions take an `f64` here.
+            Some(ArrivalCurve::new(Default::default(), &stages, second))
         }
         _ => None,
     };
@@ -206,10 +214,10 @@ fn main() {
     };
 
     std::thread::sleep(WARMUP);
-    let (cpu_before, switches_before) = usage();
+    let before = usage();
     let started = Instant::now();
     std::thread::sleep(window);
-    let (cpu, switches) = usage();
+    let after = usage();
     let elapsed = started.elapsed().as_secs_f64();
 
     let cancelled = Instant::now();
@@ -218,11 +226,14 @@ fn main() {
     let cancel_latency = cancelled.elapsed();
 
     println!("{case}, {vus} VUs, {seconds} s");
-    println!(
-        "  cpu: {:.2}% of one core, context switches: {:.0}/s",
-        (cpu - cpu_before).as_secs_f64() / elapsed * 100.0,
-        (switches - switches_before) as f64 / elapsed
-    );
+    match before.zip(after) {
+        Some(((cpu_before, switches_before), (cpu, switches))) => println!(
+            "  cpu: {:.2}% of one core, context switches: {:.0}/s",
+            (cpu - cpu_before).as_secs_f64() / elapsed * 100.0,
+            (switches - switches_before) as f64 / elapsed
+        ),
+        None => println!("  cpu, context switches: not measured on this platform"),
+    }
     println!(
         "  stop after cancel: {:.1} ms",
         cancel_latency.as_secs_f64() * 1000.0

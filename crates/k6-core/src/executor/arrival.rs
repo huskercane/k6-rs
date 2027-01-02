@@ -1,44 +1,65 @@
 //! The arrival-rate curve: a JS-free, executor-agnostic model of *how many
 //! iterations should have started by time t* for a piecewise-linear rate schedule.
 //!
-//! This is the single source of truth for the arrival integral. Both the sync
-//! `RampingArrivalRateExecutor` and the coroutine arrival-rate coordinator
-//! (`k6_js::pool`) consume it, so the k-th arrival's scheduled position is
-//! identical by construction — arrival-instant parity is structural, not
-//! re-derived. Constant-arrival-rate is the degenerate case of one flat stage
+//! This is the single source of truth for the arrival schedule. The arrival-rate
+//! coordinator (`k6_js::pool`) asks [`ArrivalCurve::arrival_time`] when each arrival
+//! is due. Constant-arrival-rate is the degenerate case of one flat stage
 //! ([`ArrivalCurve::constant`]).
 
 use std::time::Duration;
 
 use crate::config::Stage;
 
-/// A piecewise-linear arrival-rate schedule. `timeline` holds one segment per
-/// stage as `(stage_start, stage_end, from_rate, to_rate)` where rates are in
-/// iterations per `time_unit`.
+/// One stage of an [`ArrivalCurve`], its rate moving linearly from `from_rate` to
+/// `to_rate` (iterations per time unit).
+#[derive(Debug, Clone)]
+struct Segment {
+    start: Duration,
+    end: Duration,
+    from_rate: u32,
+    to_rate: u32,
+    /// Twice the area under the curve from 0 to `start` and to `end`, in rate x
+    /// nanoseconds. Doubling makes the area of a ramp a whole number, so these are
+    /// exact, and which stage an arrival falls in does not depend on rounding.
+    area_before: u128,
+    area_after: u128,
+}
+
+/// A piecewise-linear arrival-rate schedule.
 #[derive(Debug, Clone)]
 pub struct ArrivalCurve {
-    timeline: Vec<(Duration, Duration, f64, f64)>,
+    timeline: Vec<Segment>,
     total_duration: Duration,
-    time_unit_secs: f64,
+    time_unit: Duration,
 }
 
 impl ArrivalCurve {
     /// Build from a starting rate and a list of stages (each ramps linearly from
     /// the previous rate to its `target` over its `duration`).
-    pub fn new(start_rate: f64, stages: &[Stage], time_unit: Duration) -> Self {
+    pub fn new(start_rate: u32, stages: &[Stage], time_unit: Duration) -> Self {
         let mut timeline = Vec::with_capacity(stages.len());
-        let mut offset = Duration::ZERO;
-        let mut prev_rate = start_rate;
+        let mut start = Duration::ZERO;
+        let mut from_rate = start_rate;
+        let mut area_before = 0;
         for stage in stages {
-            let stage_end = offset + stage.duration;
-            timeline.push((offset, stage_end, prev_rate, stage.target as f64));
-            prev_rate = stage.target as f64;
-            offset = stage_end;
+            let end = start + stage.duration;
+            let to_rate = stage.target;
+            let rates = u128::from(from_rate) + u128::from(to_rate);
+            let area_after = area_before + rates * stage.duration.as_nanos();
+            timeline.push(Segment {
+                start,
+                end,
+                from_rate,
+                to_rate,
+                area_before,
+                area_after,
+            });
+            (start, from_rate, area_before) = (end, to_rate, area_after);
         }
         Self {
             timeline,
-            total_duration: offset,
-            time_unit_secs: time_unit.as_secs_f64(),
+            total_duration: start,
+            time_unit,
         }
     }
 
@@ -48,7 +69,7 @@ impl ArrivalCurve {
     /// ticker would — one code path for both arrival executors.
     pub fn constant(rate: u32, time_unit: Duration, duration: Duration) -> Self {
         Self::new(
-            rate as f64,
+            rate,
             &[Stage {
                 duration,
                 target: rate,
@@ -66,57 +87,49 @@ impl ArrivalCurve {
     /// definite integral of the piecewise-linear rate curve from 0 to `elapsed`,
     /// in iterations.
     ///
-    /// Within a stage the rate moves linearly from `from_rate` to `to_rate` (per
-    /// time unit), so the area over a partial stage of length `u` is
-    /// `from_rate*u + (to_rate - from_rate) * u^2 / (2 * stage_dur)`. Summing the
-    /// fully/partially elapsed stages and dividing by the time unit gives the exact
-    /// expected iteration count at `elapsed`. Integrating (rather than sampling the
-    /// instantaneous rate and sleeping `1/rate`) is what removes the ~8%
-    /// under-dispatch bias on ramps.
+    /// Exact at the end of each stage, and subject to rounding within one. To decide
+    /// whether an arrival is due, use [`Self::arrival_time`].
+    ///
+    /// Within a stage the area over a partial stage of length `u` is
+    /// `from_rate*u + (to_rate - from_rate) * u^2 / (2 * stage_dur)`. Integrating
+    /// (rather than sampling the instantaneous rate and sleeping `1/rate`) is what
+    /// removes the ~8% under-dispatch bias on ramps.
     pub fn expected_arrivals(&self, elapsed: Duration) -> f64 {
-        let mut area = 0.0; // ∫ rate_in_time_unit dt
-        for &(stage_start, stage_end, from_rate, to_rate) in &self.timeline {
-            if elapsed <= stage_start {
-                break;
-            }
-            let stage_dur = (stage_end - stage_start).as_secs_f64();
-            if stage_dur <= 0.0 {
-                continue;
-            }
-            let u = (elapsed.min(stage_end) - stage_start).as_secs_f64();
-            area += from_rate * u + (to_rate - from_rate) * u * u / (2.0 * stage_dur);
-        }
-        area / self.time_unit_secs
+        // The stage that `elapsed` is in, or else the last one.
+        let index = self.timeline.partition_point(|s| s.end < elapsed);
+        let Some(stage) = self.timeline.get(index).or(self.timeline.last()) else {
+            return 0.0;
+        };
+        let area = if elapsed >= stage.end {
+            stage.area_after as f64
+        } else {
+            let (from, to) = (f64::from(stage.from_rate), f64::from(stage.to_rate));
+            let u = (elapsed - stage.start).as_nanos() as f64;
+            let length = (stage.end - stage.start).as_nanos() as f64;
+            stage.area_before as f64 + 2.0 * from * u + (to - from) * u * u / length
+        };
+        area / (2 * self.time_unit.as_nanos()) as f64
     }
 
-    /// When arrival number `n` (counting from 1) is due: the earliest time at which
-    /// [`Self::expected_arrivals`] reaches `n`. `None` if the curve ends first.
+    /// When arrival number `n` (counting from 1) is due: the time at which the
+    /// integral of the rate reaches `n`. `None` if the curve ends first.
     ///
-    /// This only says how long to wait. `expected_arrivals` decides how many
-    /// arrivals are due, because rounding can put this a moment off.
+    /// This alone decides which arrivals are due. Times never decrease as `n` grows.
     pub fn arrival_time(&self, n: u64) -> Option<Duration> {
-        // Area still to cover, in the units of `expected_arrivals`' integral.
-        let mut left = n as f64 * self.time_unit_secs;
-        for &(stage_start, stage_end, from_rate, to_rate) in &self.timeline {
-            let stage_dur = (stage_end - stage_start).as_secs_f64();
-            let area = (from_rate + to_rate) / 2.0 * stage_dur;
-            if area <= 0.0 {
-                continue;
-            }
-            if left > area {
-                left -= area;
-                continue;
-            }
-            // Solve `slope/2 * u^2 + from_rate * u = left` for u. This form of the
-            // root also holds for a flat stage, where the slope is zero.
-            let slope = (to_rate - from_rate) / stage_dur;
-            let root = (from_rate * from_rate + 2.0 * slope * left).max(0.0).sqrt();
-            let u = (2.0 * left / (from_rate + root)).min(stage_dur);
-            // Round up, so that the arrival is due at the returned time.
-            let nanos = Duration::from_nanos((u * 1e9).ceil() as u64 + 1);
-            return Some((stage_start + nanos).min(stage_end));
+        let needed = u128::from(n) * 2 * self.time_unit.as_nanos();
+        let index = self.timeline.partition_point(|s| s.area_after < needed);
+        let stage = self.timeline.get(index)?;
+        if needed == stage.area_after {
+            return Some(stage.end);
         }
-        None
+        // Solve `slope * u^2 + 2 * from * u = left` for u. This form of the root also
+        // holds for a flat stage, where the slope is zero.
+        let left = (needed - stage.area_before) as f64;
+        let (from, to) = (f64::from(stage.from_rate), f64::from(stage.to_rate));
+        let slope = (to - from) / (stage.end - stage.start).as_nanos() as f64;
+        let root = (from * from + slope * left).max(0.0).sqrt();
+        let u = Duration::from_nanos((left / (from + root)).ceil() as u64);
+        Some((stage.start + u).min(stage.end))
     }
 }
 
@@ -128,7 +141,7 @@ mod tests {
     fn expected_arrivals_integrates_the_ramp() {
         // Constant 50/s for 1s → exactly 50 (rectangle).
         let flat = ArrivalCurve::new(
-            50.0,
+            50,
             &[Stage { duration: Duration::from_secs(1), target: 50 }],
             Duration::from_secs(1),
         );
@@ -136,7 +149,7 @@ mod tests {
 
         // Linear ramp 0→100/s over 2s → triangle = 100; halfway (1s) → 25.
         let ramp = ArrivalCurve::new(
-            0.0,
+            0,
             &[Stage { duration: Duration::from_secs(2), target: 100 }],
             Duration::from_secs(1),
         );
@@ -145,7 +158,7 @@ mod tests {
 
         // 0→50→50→0 (2s,1s,2s) = triangle+rect+triangle = 150.
         let multi = ArrivalCurve::new(
-            0.0,
+            0,
             &[
                 Stage { duration: Duration::from_secs(2), target: 50 },
                 Stage { duration: Duration::from_secs(1), target: 50 },
@@ -177,12 +190,12 @@ mod tests {
             list.iter().map(stage).collect()
         };
         for (start_rate, list, unit_secs) in [
-            (50.0, &[(2_000, 50)][..], 1),
-            (0.0, &[(2_000, 100), (1_000, 100), (2_000, 0)][..], 1),
+            (50, &[(2_000, 50)][..], 1),
+            (0, &[(2_000, 100), (1_000, 100), (2_000, 0)][..], 1),
             // A pause, then a jump through a stage without a duration.
-            (20.0, &[(1_000, 0), (5_000, 0), (0, 300), (1_000, 300)][..], 1),
+            (20, &[(1_000, 0), (5_000, 0), (0, 300), (1_000, 300)][..], 1),
             // Slower than one arrival per second.
-            (30.0, &[(60_000, 30), (60_000, 5)][..], 60),
+            (30, &[(60_000, 30), (60_000, 5)][..], 60),
         ] {
             let curve = ArrivalCurve::new(start_rate, &stages(list), Duration::from_secs(unit_secs));
             let total = curve.total_duration();
@@ -204,11 +217,49 @@ mod tests {
         }
     }
 
+    fn stage(ms: u64, target: u32) -> Stage {
+        Stage { duration: Duration::from_millis(ms), target }
+    }
+
+    /// An arrival that completes exactly where a stage ends is due there. Rounding
+    /// must not push it past the zero-rate stage that follows.
+    #[test]
+    fn arrival_at_a_stage_boundary_is_due_there() {
+        let second = Duration::from_secs(1);
+        for (start_rate, list, count, at_ms) in [
+            (1, &[stage(410, 1), stage(1_180, 0), stage(1_000, 0)][..], 1, 1_590),
+            (10, &[stage(2_600, 0), stage(1_000, 0)][..], 13, 2_600),
+        ] {
+            let curve = ArrivalCurve::new(start_rate, list, second);
+            let at = Duration::from_millis(at_ms);
+            assert_eq!(curve.arrival_time(count), Some(at), "{list:?}");
+            assert_eq!(curve.arrival_time(count + 1), None, "{list:?}");
+            assert_eq!(curve.expected_arrivals(at), count as f64, "{list:?}");
+            assert_eq!(curve.expected_arrivals(curve.total_duration()), count as f64);
+        }
+    }
+
+    /// Both methods agree on how many arrivals a curve has, for many stage lengths.
+    #[test]
+    fn arrival_time_and_expected_arrivals_agree_on_the_count() {
+        for first in (10..1_000).step_by(10) {
+            for second in (10..1_000).step_by(70) {
+                let list = [stage(first, 10), stage(second, 0), stage(1_000, 0)];
+                let curve = ArrivalCurve::new(10, &list, Duration::from_secs(1));
+                let count = curve.expected_arrivals(curve.total_duration()) as u64;
+                let last = (1..).take_while(|&n| curve.arrival_time(n).is_some()).count();
+                assert_eq!(last as u64, count, "{list:?}");
+                // 10/s, then half of that on average. In units of 1/200 arrival.
+                assert_eq!(count, (2 * first + second) / 200, "{list:?}");
+            }
+        }
+    }
+
     #[test]
     fn arrival_time_is_none_without_a_rate() {
         let idle = ArrivalCurve::constant(0, Duration::from_secs(1), Duration::from_secs(60));
         assert_eq!(idle.arrival_time(1), None);
-        let empty = ArrivalCurve::new(10.0, &[], Duration::from_secs(1));
+        let empty = ArrivalCurve::new(10, &[], Duration::from_secs(1));
         assert_eq!(empty.arrival_time(1), None);
     }
 }

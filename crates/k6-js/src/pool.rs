@@ -1062,14 +1062,15 @@ fn run_coordinator(
         }
 
         let elapsed = start.elapsed();
-        let clamped = elapsed.min(total);
-        let target = curve.expected_arrivals(clamped);
 
-        // Fire every arrival whose scheduled position we've passed. Structurally
-        // identical to the sync executor's `while … { try_acquire → run |
-        // record_dropped }`: `idle.pop_front() == None` ⟺ pool exhausted ⟺ DROP,
-        // at the same integral instants. That correspondence IS the equivalence.
-        while (dispatched as f64) + 1.0 <= target {
+        // Fire every arrival that is due: `idle.pop_front() == None` ⟺ pool
+        // exhausted ⟺ DROP. The same due time ends the wait below, so the wait can
+        // never be for an arrival that this loop does not consider due.
+        let next_due = loop {
+            let due = curve.arrival_time(dispatched + 1);
+            if due.is_none_or(|at| at > elapsed) {
+                break due;
+            }
             dispatched += 1;
             match idle.pop_front() {
                 // Dispatch to an idle VU. A closed VU channel (raced shutdown) is
@@ -1083,7 +1084,7 @@ fn run_coordinator(
                     dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
-        }
+        };
 
         if elapsed >= total {
             break;
@@ -1092,8 +1093,7 @@ fn run_coordinator(
         // Park until the next arrival is due, or the run ends. Idle reports do not
         // end the wait: they only matter once an arrival is due, and are drained
         // then. The catch-up loop above guarantees the count if this wakes late.
-        let next = curve.arrival_time(dispatched + 1).unwrap_or(total);
-        let wake_at = (start + next).max(Instant::now() + MIN_DISPATCH_WAIT);
+        let wake_at = (start + next_due.unwrap_or(total)).max(Instant::now() + MIN_DISPATCH_WAIT);
         wait_until(wake_at.min(start + total), cancel.cancelled());
     }
 
@@ -1815,7 +1815,7 @@ mod tests {
     fn arrival_rate_ramp_completed_lands_on_integral() {
         use k6_core::config::Stage;
         let curve = ArrivalCurve::new(
-            0.0,
+            0,
             &[Stage {
                 duration: Duration::from_millis(300),
                 target: 100,
@@ -2121,6 +2121,47 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
     }
 
+    /// An arrival due exactly where a ramp down ends is dispatched there, not when
+    /// the zero-rate stage after it ends.
+    #[test]
+    fn arrival_at_the_end_of_a_ramp_down_is_not_delayed() {
+        for (start_rate, ramp, count, due_ms) in [
+            (1, &[stage(410, 1), stage(1_180, 0)][..], 1, 1_590),
+            (10, &[stage(2_600, 0)][..], 13, 2_600),
+        ] {
+            let (idle_tx, idle_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (run_tx, mut run_rx) = tokio::sync::mpsc::unbounded_channel();
+            idle_tx.send(0).unwrap();
+            let stages = [ramp, &[stage(60_000, 0)]].concat();
+            let curve = ArrivalCurve::new(start_rate, &stages, Duration::from_secs(1));
+            let cancel = CancellationToken::new();
+            let started = Instant::now();
+            let coordinator = {
+                let (cancel, dropped) = (cancel.clone(), Arc::new(AtomicU64::new(0)));
+                thread::spawn(move || {
+                    run_coordinator(idle_rx, vec![run_tx], curve, 1, cancel, dropped)
+                })
+            };
+            // End the run well before the zero-rate stage does.
+            let due = Duration::from_millis(due_ms);
+            let canceller = thread::spawn(move || {
+                thread::sleep((due + Duration::from_secs(2)).saturating_sub(started.elapsed()));
+                cancel.cancel();
+            });
+            let mut last = Duration::ZERO;
+            let mut dispatched = 0;
+            while run_rx.blocking_recv().is_some() {
+                dispatched += 1;
+                last = started.elapsed();
+                idle_tx.send(0).unwrap();
+            }
+            canceller.join().unwrap();
+            coordinator.join().unwrap();
+            assert_eq!(dispatched, count, "{stages:?}");
+            assert!(last >= due, "{stages:?}: dispatched early, at {last:?}");
+        }
+    }
+
     /// With no arrival due for an hour, only cancellation can end the run.
     #[test]
     fn cancel_ends_a_zero_rate_stage() {
@@ -2159,7 +2200,7 @@ mod tests {
             stage(100, 400),
             stage(100, 0),
         ];
-        let curve = ArrivalCurve::new(100.0, &stages, Duration::from_secs(1));
+        let curve = ArrivalCurve::new(100, &stages, Duration::from_secs(1));
         let scheduled = curve.expected_arrivals(curve.total_duration()) as u64;
         let script = r#"
             export default function () {

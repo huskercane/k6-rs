@@ -36,7 +36,13 @@ pub struct ArrivalCurve {
 impl ArrivalCurve {
     /// Build from a starting rate and a list of stages (each ramps linearly from
     /// the previous rate to its `target` over its `duration`).
+    ///
+    /// # Panics
+    ///
+    /// If `time_unit` is zero. Every arrival would be due at once, without end.
+    /// Reading the options rejects this.
     pub fn new(start_rate: u32, stages: &[Stage], time_unit: Duration) -> Self {
+        assert!(!time_unit.is_zero(), "time_unit must be more than 0");
         let mut timeline = Vec::with_capacity(stages.len());
         let mut start = Duration::ZERO;
         let mut from_rate = start_rate;
@@ -253,6 +259,12 @@ mod tests {
                 assert_eq!(count, (2 * first + second) / 200, "{list:?}");
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "time_unit must be more than 0")]
+    fn a_zero_time_unit_is_refused() {
+        ArrivalCurve::constant(0, Duration::ZERO, Duration::from_secs(1));
     }
 
     #[test]

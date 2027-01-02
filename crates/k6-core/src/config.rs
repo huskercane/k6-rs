@@ -594,7 +594,7 @@ fn parse_scenario(val: &Value) -> Result<ScenarioConfig> {
         },
         "constant-arrival-rate" => ExecutorType::ConstantArrivalRate {
             rate: get_u32(obj, "rate").context("constant-arrival-rate requires 'rate'")?,
-            time_unit: get_duration_or(obj, "timeUnit", Duration::from_secs(1)),
+            time_unit: get_time_unit(obj)?,
             duration: get_duration(obj, "duration")?,
             pre_allocated_vus: get_u32(obj, "preAllocatedVUs")
                 .context("constant-arrival-rate requires 'preAllocatedVUs'")?,
@@ -606,7 +606,7 @@ fn parse_scenario(val: &Value) -> Result<ScenarioConfig> {
                 obj.get("stages")
                     .context("ramping-arrival-rate requires 'stages'")?,
             )?,
-            time_unit: get_duration_or(obj, "timeUnit", Duration::from_secs(1)),
+            time_unit: get_time_unit(obj)?,
             pre_allocated_vus: get_u32(obj, "preAllocatedVUs")
                 .context("ramping-arrival-rate requires 'preAllocatedVUs'")?,
             max_vus: get_u32(obj, "maxVUs").ok(),
@@ -675,6 +675,17 @@ fn get_duration_or(obj: &serde_json::Map<String, Value>, key: &str, default: Dur
         .and_then(|v| v.as_str())
         .and_then(|s| parse_duration(s).ok())
         .unwrap_or(default)
+}
+
+/// The time that an arrival rate refers to. Zero would make the rate infinite.
+fn get_time_unit(obj: &serde_json::Map<String, Value>) -> Result<Duration> {
+    let time_unit = get_duration_or(obj, "timeUnit", Duration::from_secs(1));
+    let zero_number = obj.get("timeUnit").and_then(Value::as_f64) == Some(0.0);
+    anyhow::ensure!(
+        !time_unit.is_zero() && !zero_number,
+        "'timeUnit' must be more than 0"
+    );
+    Ok(time_unit)
 }
 
 fn parse_tls_version(value: &Value) -> Result<TlsVersionConfig> {
@@ -1120,6 +1131,34 @@ mod tests {
         });
 
         assert!(parse_options(&opts).is_err());
+    }
+
+    /// A rate per zero time has no meaning, whatever the rate.
+    #[test]
+    fn zero_time_unit_fails_for_both_arrival_executors() {
+        for rate in [0, 10] {
+            for time_unit in [json!("0s"), json!("0ms"), json!(0)] {
+                for mut scenario in [
+                    json!({ "executor": "constant-arrival-rate", "rate": rate, "duration": "1s" }),
+                    json!({
+                        "executor": "ramping-arrival-rate",
+                        "startRate": rate,
+                        "stages": [{ "duration": "1s", "target": rate }],
+                    }),
+                ] {
+                    scenario["preAllocatedVUs"] = json!(1);
+                    scenario["timeUnit"] = json!("1ms");
+                    let parse = |scenario: &Value| {
+                        parse_options(&json!({ "scenarios": { "load": scenario } }))
+                    };
+                    assert!(parse(&scenario).is_ok(), "{scenario}");
+                    scenario["timeUnit"] = time_unit.clone();
+                    let error = format!("{:#}", parse(&scenario).expect_err("zero timeUnit"));
+                    assert!(error.contains("'load'"), "{error}");
+                    assert!(error.contains("timeUnit"), "{error}");
+                }
+            }
+        }
     }
 
     #[test]

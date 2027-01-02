@@ -1022,14 +1022,14 @@ async fn run_test(
     // Use the shared execution window, including scheduled idle gaps but
     // excluding setup and teardown. Overlapping scenario durations are not summed.
     let total_duration = exec_duration;
-    let snapshot = metrics.registry.snapshot(total_duration.as_secs_f64());
+    let mut snapshot = metrics.registry.snapshot(total_duration.as_secs_f64());
 
     // Evaluate thresholds (unless --no-thresholds)
     let threshold_results = if !cli.no_thresholds && !test_config.thresholds.is_empty() {
-        Some(k6_core::thresholds::evaluate(
-            &test_config.thresholds,
-            &snapshot,
-        ))
+        let results = k6_core::thresholds::evaluate(&test_config.thresholds, &snapshot);
+        // The reports below must show every outcome, also where nothing was measured.
+        snapshot.add_empty_metrics(test_config.thresholds.keys(), &metric_kinds);
+        Some(results)
     } else {
         None
     };

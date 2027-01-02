@@ -158,13 +158,13 @@ live elsewhere. Build the upstream oracle first: `cd ../k6 && go build -o k6 .`.
 Two more checks use the same binaries:
 
 ```bash
-# The gate must report a k6-rs that loses requests
+# The gate must report a k6-rs that loses requests, crashes or hangs
 python3 crates/k6-conformance/tests/negative_control.py --harness target/debug/k6-conformance
 # Workload defaults, execution identity, abort and unsupported options
 python3 crates/k6-conformance/tests/cli_regressions.py --bin target/debug/k6-rs
 ```
 
-`KNOWN_GAPS` in `cli_regressions.py` lists the cases that k6-rs does not pass yet, with their issues. A fix must remove its entry, or the script fails.
+`KNOWN_GAPS` in `cli_regressions.py` lists the cases that k6-rs does not pass yet, with their issues and the exit code, iteration count and output that k6-rs shows instead. Any other failure of these cases is a new regression. Crashes and timeouts always fail. A fix must remove its entry, or the script fails.
 
 ### Benchmarks
 

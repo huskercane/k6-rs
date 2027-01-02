@@ -1287,6 +1287,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "k6-core",
+ "libc",
  "md-5",
  "md4",
  "pbkdf2",

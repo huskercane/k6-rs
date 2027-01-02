@@ -43,12 +43,18 @@ use k6_core::traits::{HttpClient, RunSummary};
 
 use crate::coroutine_vu::{IterationOutcome, VuSpec, build_coroutine_vu_spec};
 use crate::vu_sched::{HardStop, IterationControl, Shared, spawn_vu_hard};
+use crate::wait::wait_until;
 
 /// Max wait for VUs to report their initial idle at arrival-rate startup before
 /// the coordinator proceeds degraded. Idle reports are near-instant (a channel
 /// send before any Context init), so this only ever fires when a VU has died
 /// mid-construction — it converts a would-be deadlock into a logged degraded run.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The coordinator waits at least this long between dispatches. Arrivals that are
+/// closer together are dispatched as a group, which limits how often it wakes up
+/// at high rates.
+const MIN_DISPATCH_WAIT: Duration = Duration::from_micros(500);
 
 /// Loop-thread count for `num_vus`: one per core, capped at the VU count (never
 /// more threads than VUs), floored at 1 when there are VUs at all.
@@ -481,21 +487,18 @@ where
     }
 }
 
-/// Ramping-VUs control: the VU is ACTIVE iff its global index is below the desired
-/// active count (`my_index < desired`), which a controller thread drives along the
-/// `VuRampSchedule`. Active ⇒ run the next iteration; inactive ⇒ park (poll) until
-/// it becomes active again or the run stops. So `max_vus` coroutines are all
-/// pre-allocated (fixed memory) but only `desired` run at any moment — deactivating
-/// the highest indices first, matching the sync executor's scale-down.
+/// Ramping-VUs control: a controller thread activates and deactivates this VU along
+/// the `VuRampSchedule`. Active ⇒ run the next iteration; inactive ⇒ park until it
+/// becomes active again or the run stops. So `max_vus` coroutines are all
+/// pre-allocated (fixed memory) but only the desired count run at any moment —
+/// deactivating the highest indices first.
 struct RampingControl {
     observer: Option<Arc<k6_core::control::Control>>,
     active: bool,
-    my_index: usize,
-    /// Broadcast of the desired active-VU count from the controller. An inactive VU
-    /// parks on `changed()` — waking ONLY on a ramp change, not on a timer — so idle
-    /// VUs cost zero wakeups (the poll version fired ~50×/s per idle VU; at a
-    /// 7900-VU ramp that was ~400k timer-fires/s of pure overhead).
-    desired_rx: tokio::sync::watch::Receiver<u32>,
+    /// Whether this VU should be running. Each VU has its own channel, so a ramp
+    /// step wakes only the VUs that it starts. With a shared one, every step would
+    /// wake every parked VU.
+    wanted: tokio::sync::watch::Receiver<bool>,
     stop: CancellationToken,
     result: Rc<RefCell<Option<IterationOutcome>>>,
     completed: Arc<AtomicU64>,
@@ -539,19 +542,44 @@ impl IterationControl for RampingControl {
             }
             // `borrow_and_update` marks this version seen, so the `changed()` below
             // waits for the NEXT ramp change (no missed change, no spurious wake).
-            let active = (self.my_index as u32) < *self.desired_rx.borrow_and_update();
+            let active = *self.wanted.borrow_and_update();
             self.active(active);
             if active {
                 return true;
             }
-            // Inactive: sleep until the desired count changes OR the run stops. A
-            // dropped sender (controller exit) resolves `changed()` as Err → we loop
-            // and observe `stop` cancelled → false.
+            // Inactive: park until activated OR the run stops. The controller only
+            // drops its senders once it has stopped the run.
             tokio::select! {
-                _ = self.desired_rx.changed() => {}
+                changed = self.wanted.changed() => if changed.is_err() { return false },
                 _ = self.stop.cancelled() => return false,
             }
         }
+    }
+}
+
+/// Start and stop VUs along `schedule` until it ends or `cancel` fires. Parks
+/// between changes, and wakes only VUs that change state.
+fn run_ramp_controller(
+    schedule: &VuRampSchedule,
+    start: Instant,
+    wanted: &[tokio::sync::watch::Sender<bool>],
+    cancel: &CancellationToken,
+) {
+    let total = schedule.total_duration();
+    let mut active = 0;
+    loop {
+        let elapsed = start.elapsed();
+        if cancel.is_cancelled() || elapsed >= total {
+            return;
+        }
+        let want = (schedule.interpolate(elapsed) as usize).min(wanted.len());
+        for vu in &wanted[active.min(want)..active.max(want)] {
+            vu.send_replace(want > active);
+        }
+        active = want;
+        // Waiting for a point on the run's clock: a late wakeup does not delay the
+        // ones after it.
+        wait_until(start + schedule.next_change(elapsed), cancel.cancelled());
     }
 }
 
@@ -583,36 +611,27 @@ where
     let deadline = start + total_duration;
     let completed = Arc::new(AtomicU64::new(0));
     let errored = Arc::new(AtomicU64::new(0));
-    // Desired active-VU count, broadcast to all VUs via a watch channel (see
-    // RampingControl — event-driven, not polled).
-    let (desired_tx, desired_rx) = tokio::sync::watch::channel(0u32);
+    let (wanted_tx, wanted_rx): (Vec<_>, Vec<_>) = (0..max_vus)
+        .map(|_| tokio::sync::watch::channel(false))
+        .unzip();
+    let wanted_rx = Arc::new(wanted_rx);
     // Graceful stop for the VUs, fired by the controller at schedule end / cancel.
     let stop = CancellationToken::new();
     let mut hard = HardStop::from_control(spec.control.clone());
     // RampingControl observes activation, including parking between stages.
     hard.control = None;
 
-    // Controller: drive `desired` along the schedule until the schedule ends (or
-    // cancel), then fire `stop` so every VU graceful-stops at its next boundary.
-    // On exit it drops `desired_tx`, waking any VU parked on `changed()`.
+    // Controller: drive the VUs along the schedule until it ends (or cancel), then
+    // fire `stop` so every VU graceful-stops at its next boundary. The guard also
+    // stops them if the controller panics.
     let controller = {
-        let stop = stop.clone();
+        let stop = stop.clone().drop_guard();
         let cancel = cancel.clone();
         thread::Builder::new()
             .name("k6-ramp-controller".into())
             .spawn(move || {
-                let mut last = u32::MAX;
-                while !cancel.is_cancelled() && start.elapsed() < total_duration {
-                    let want = schedule.interpolate(start.elapsed());
-                    // Only broadcast on an actual change — no-op sends would wake
-                    // every idle VU for nothing.
-                    if want != last {
-                        let _ = desired_tx.send(want);
-                        last = want;
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                }
-                stop.cancel();
+                let _stop = stop;
+                run_ramp_controller(&schedule, start, &wanted_tx, &cancel);
             })
             .expect("spawn ramp controller")
     };
@@ -626,8 +645,7 @@ where
         move |index: usize, result: Rc<RefCell<Option<IterationOutcome>>>| RampingControl {
             observer: observer.clone(),
             active: false,
-            my_index: index,
-            desired_rx: desired_rx.clone(),
+            wanted: wanted_rx[index].clone(),
             stop: stop.clone(),
             result,
             completed: Arc::clone(&completed),
@@ -660,45 +678,55 @@ where
     }
 }
 
-/// Constant-vus watchdog: graceful stop begins at `deadline` (or earlier on
-/// `cancel`); this fires the hard `token` `graceful_stop` after that, unless the
-/// run finishes first ([`Watchdog::finish`]). Distinct from the arrival watchdog,
-/// whose graceful stop begins the moment the coordinator returns.
+/// Fires the hard-cancellation `token` if the run does not finish in time. It has
+/// its own thread, so it also works while a script blocks every loop thread.
+struct Watchdog {
+    handle: thread::JoinHandle<()>,
+    done: CancellationToken,
+}
+
+impl Watchdog {
+    /// The loop threads all joined ⇒ tell the watchdog to exit without firing.
+    fn finish(self) {
+        self.done.cancel();
+        let _ = self.handle.join();
+    }
+}
+
+/// A watchdog for a run that is stopping already: fires `token` after
+/// `graceful_stop`, unless [`Watchdog::finish`] is called first.
+fn spawn_hard_stop_watchdog(token: CancellationToken, graceful_stop: Duration) -> Watchdog {
+    let deadline = Instant::now();
+    spawn_hard_stop_watchdog_at(token, CancellationToken::new(), deadline, graceful_stop)
+}
+
+/// A watchdog for a run that stops at `deadline`, or earlier on `cancel`: fires
+/// `token` a `graceful_stop` after that, unless [`Watchdog::finish`] is called first.
 fn spawn_hard_stop_watchdog_at(
     token: CancellationToken,
     cancel: CancellationToken,
     deadline: Instant,
     graceful_stop: Duration,
 ) -> Watchdog {
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let done_thread = Arc::clone(&done);
+    let done = CancellationToken::new();
+    let finished = done.clone();
     let handle = thread::Builder::new()
         .name("k6-hardstop".into())
         .spawn(move || {
-            // Phase 1: wait for graceful stop to begin (deadline or cancel).
-            while !done_thread.load(Ordering::Relaxed)
-                && !cancel.is_cancelled()
-                && Instant::now() < deadline
-            {
-                thread::sleep(Duration::from_millis(5));
-            }
-            if done_thread.load(Ordering::Relaxed) {
-                return;
-            }
-            // Phase 2: graceful window, then arm the hard tier.
-            let hard_at = Instant::now() + graceful_stop;
-            while !done_thread.load(Ordering::Relaxed) && Instant::now() < hard_at {
-                thread::sleep(Duration::from_millis(5));
-            }
-            if !done_thread.load(Ordering::Relaxed) {
+            let stopping = async {
+                tokio::select! {
+                    _ = finished.cancelled() => {}
+                    _ = cancel.cancelled() => {}
+                }
+            };
+            wait_until(deadline, stopping);
+            let hard_at = Instant::now().min(deadline) + graceful_stop;
+            if wait_until(hard_at, finished.cancelled()).is_none() {
                 token.cancel();
             }
         })
         .expect("spawn hard-stop watchdog");
-    Watchdog {
-        handle: Some(handle),
-        done,
-    }
+    Watchdog { handle, done }
 }
 
 // ---------------------------------------------------------------------------
@@ -882,47 +910,6 @@ where
     }
 }
 
-/// A watchdog that arms the hard-cancellation `token` a `graceful_stop` after the
-/// run's graceful stop begins — unless [`Watchdog::finish`] is called first
-/// (all VUs stopped gracefully, the common case). Fires exactly once. Kept generic
-/// so both arrival-rate and constant-vus reuse it.
-struct Watchdog {
-    handle: Option<thread::JoinHandle<()>>,
-    done: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Watchdog {
-    /// The loop threads all joined ⇒ tell the watchdog to exit without firing.
-    fn finish(mut self) {
-        self.done.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-fn spawn_hard_stop_watchdog(token: CancellationToken, graceful_stop: Duration) -> Watchdog {
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let done_thread = Arc::clone(&done);
-    let handle = thread::Builder::new()
-        .name("k6-hardstop".into())
-        .spawn(move || {
-            let deadline = Instant::now() + graceful_stop;
-            while !done_thread.load(Ordering::Relaxed) {
-                if Instant::now() >= deadline {
-                    token.cancel();
-                    return;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-        })
-        .expect("spawn hard-stop watchdog");
-    Watchdog {
-        handle: Some(handle),
-        done,
-    }
-}
-
 /// One arrival-rate loop thread: a current-thread runtime + `LocalSet` hosting its
 /// VUs, each with an [`ArrivalControl`] wired to its own dispatch receiver.
 #[allow(clippy::too_many_arguments)]
@@ -1002,6 +989,44 @@ fn run_arrival_loop_thread<C>(
     });
 }
 
+/// Collect all N VUs' initial idle reports (the "pool full at t=0" equivalence — no
+/// startup skew). Cancel- and timeout-aware by design: a VU that dies before its
+/// first report (e.g. a coroutine-stack alloc OOM at 7900 VUs — the soak condition)
+/// must NOT hang the whole run. On cancel or at `deadline` we proceed DEGRADED with
+/// whoever reported (logged); the un-reported VUs simply aren't in the idle set.
+fn collect_ready_vus(
+    idle_rx: &mut UnboundedReceiver<usize>,
+    num_vus: usize,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> VecDeque<usize> {
+    let mut idle = VecDeque::with_capacity(num_vus);
+    while idle.len() < num_vus {
+        let report = async {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                report = idle_rx.recv() => report,
+            }
+        };
+        match wait_until(deadline, report) {
+            Some(Some(id)) => idle.push_back(id),
+            // Cancelled, or every VU dropped its idle sender before we got N
+            // reports — nothing left to wait for.
+            Some(None) => break,
+            None => {
+                eprintln!(
+                    "warning: only {}/{num_vus} VUs ready at the startup deadline; \
+                     proceeding degraded (the rest failed to initialize)",
+                    idle.len()
+                );
+                break;
+            }
+        }
+    }
+    idle
+}
+
 /// The single global coordinator. Sole owner of the idle set; drives arrivals off
 /// the shared [`ArrivalCurve`] integral. Returns the execution-window duration.
 fn run_coordinator(
@@ -1012,37 +1037,9 @@ fn run_coordinator(
     cancel: CancellationToken,
     dropped: Arc<AtomicU64>,
 ) -> Duration {
-    let mut idle: VecDeque<usize> = VecDeque::with_capacity(num_vus);
-
-    // Startup: collect all N VUs' initial idle reports (the "pool full at t=0"
-    // equivalence — no startup skew) BEFORE starting the clock. Cancel- and
-    // timeout-aware by design: a VU that dies before its first report (e.g. a
-    // coroutine-stack alloc OOM at 7900 VUs — the soak condition) must NOT hang
-    // the whole run. On cancel or the startup deadline we proceed DEGRADED with
-    // whoever reported (logged); the un-reported VUs simply aren't in the idle set.
+    // The clock only starts once the VUs are ready.
     let startup_deadline = Instant::now() + STARTUP_TIMEOUT;
-    while idle.len() < num_vus {
-        if cancel.is_cancelled() {
-            break;
-        }
-        match idle_rx.try_recv() {
-            Ok(id) => idle.push_back(id),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                if Instant::now() >= startup_deadline {
-                    eprintln!(
-                        "warning: only {}/{num_vus} VUs ready at the startup deadline; \
-                         proceeding degraded (the rest failed to initialize)",
-                        idle.len()
-                    );
-                    break;
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            // Every VU dropped its idle sender before we got N reports — nothing
-            // left to run.
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
-        }
-    }
+    let mut idle = collect_ready_vus(&mut idle_rx, num_vus, &cancel, startup_deadline);
     if idle.is_empty() {
         // No VU ever became ready (all died, or cancelled during startup). Drop the
         // dispatch senders so any late survivor stops, and report a zero window.
@@ -1065,14 +1062,15 @@ fn run_coordinator(
         }
 
         let elapsed = start.elapsed();
-        let clamped = elapsed.min(total);
-        let target = curve.expected_arrivals(clamped);
 
-        // Fire every arrival whose scheduled position we've passed. Structurally
-        // identical to the sync executor's `while … { try_acquire → run |
-        // record_dropped }`: `idle.pop_front() == None` ⟺ pool exhausted ⟺ DROP,
-        // at the same integral instants. That correspondence IS the equivalence.
-        while (dispatched as f64) + 1.0 <= target {
+        // Fire every arrival that is due: `idle.pop_front() == None` ⟺ pool
+        // exhausted ⟺ DROP. The same due time ends the wait below, so the wait can
+        // never be for an arrival that this loop does not consider due.
+        let next_due = loop {
+            let due = curve.arrival_time(dispatched + 1);
+            if due.is_none_or(|at| at > elapsed) {
+                break due;
+            }
             dispatched += 1;
             match idle.pop_front() {
                 // Dispatch to an idle VU. A closed VU channel (raced shutdown) is
@@ -1086,23 +1084,17 @@ fn run_coordinator(
                     dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
-        }
+        };
 
         if elapsed >= total {
             break;
         }
 
-        // Sleep ≈ next arrival (same prediction as the sync executor; the catch-up
-        // loop guarantees the count regardless of granularity). Cancellation is
-        // polled at the loop top, so worst-case stop latency is one sleep.
-        let inst_rate = curve.interpolate_rate(clamped);
-        let sleep = if inst_rate > 0.1 {
-            let deficit = (dispatched as f64 + 1.0 - target).max(0.0);
-            Duration::from_secs_f64((deficit / inst_rate).clamp(0.0005, 0.05))
-        } else {
-            Duration::from_millis(50)
-        };
-        thread::sleep(sleep);
+        // Park until the next arrival is due, or the run ends. Idle reports do not
+        // end the wait: they only matter once an arrival is due, and are drained
+        // then. The catch-up loop above guarantees the count if this wakes late.
+        let wake_at = (start + next_due.unwrap_or(total)).max(Instant::now() + MIN_DISPATCH_WAIT);
+        wait_until(wake_at.min(start + total), cancel.cancelled());
     }
 
     let elapsed = start.elapsed();
@@ -1823,7 +1815,7 @@ mod tests {
     fn arrival_rate_ramp_completed_lands_on_integral() {
         use k6_core::config::Stage;
         let curve = ArrivalCurve::new(
-            0.0,
+            0,
             &[Stage {
                 duration: Duration::from_millis(300),
                 target: 100,
@@ -2056,5 +2048,253 @@ mod tests {
             "cancel should cut the 30 s ramp short, got {:?}",
             summary.duration
         );
+    }
+
+    // --- waits and wakeups ---------------------------------------------------
+
+    fn stage(ms: u64, target: u32) -> k6_core::config::Stage {
+        k6_core::config::Stage {
+            duration: Duration::from_millis(ms),
+            target,
+        }
+    }
+
+    /// Far enough away that a test which waits for it has visibly hung.
+    const FAR: Duration = Duration::from_secs(3600);
+
+    /// Each way that waiting for the VUs can end, with the VUs that did report kept.
+    #[test]
+    fn startup_ends_on_readiness_closure_cancellation_or_timeout() {
+        let collect = |reports: usize, cancel: &CancellationToken, wait: Duration, close: bool| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            for id in 0..reports {
+                tx.send(id).unwrap();
+            }
+            let _open = (!close).then_some(tx);
+            collect_ready_vus(&mut rx, 3, cancel, Instant::now() + wait)
+        };
+        let live = CancellationToken::new();
+        assert_eq!(collect(3, &live, FAR, false), [0, 1, 2], "all ready");
+        assert_eq!(collect(2, &live, FAR, true), [0, 1], "the third VU died");
+        assert!(collect(0, &live, FAR, true).is_empty(), "every VU died");
+        let short = Duration::from_millis(20);
+        assert_eq!(collect(2, &live, short, false), [0, 1], "timed out");
+        // Reports that are already there count even if the deadline has passed.
+        assert_eq!(collect(3, &live, Duration::ZERO, false), [0, 1, 2]);
+
+        let cancel = CancellationToken::new();
+        let remote = cancel.clone();
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            remote.cancel();
+        });
+        let ready = collect(2, &cancel, FAR, false);
+        assert_eq!(ready, [0, 1], "cancelled while waiting");
+        canceller.join().unwrap();
+    }
+
+    /// VUs reporting idle while the coordinator waits must not advance the schedule.
+    #[test]
+    fn idle_reports_do_not_trigger_early_arrivals() {
+        let (idle_tx, idle_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (run_tx, mut run_rx) = tokio::sync::mpsc::unbounded_channel();
+        idle_tx.send(0).unwrap();
+        // One arrival, due at the end of the 300 ms.
+        let window = Duration::from_millis(300);
+        let curve = ArrivalCurve::constant(1, window, window);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let started = Instant::now();
+        let coordinator = {
+            let dropped = Arc::clone(&dropped);
+            let cancel = CancellationToken::new();
+            thread::spawn(move || run_coordinator(idle_rx, vec![run_tx], curve, 1, cancel, dropped))
+        };
+        while started.elapsed() < Duration::from_millis(200) {
+            idle_tx.send(0).unwrap();
+            assert!(run_rx.try_recv().is_err(), "dispatched early");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(run_rx.blocking_recv(), Some(()));
+        assert!(started.elapsed() >= window, "dispatched early");
+        assert_eq!(run_rx.blocking_recv(), None, "exactly one arrival");
+        coordinator.join().unwrap();
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    }
+
+    /// An arrival due exactly where a ramp down ends is dispatched there, not when
+    /// the zero-rate stage after it ends.
+    #[test]
+    fn arrival_at_the_end_of_a_ramp_down_is_not_delayed() {
+        for (start_rate, ramp, count, due_ms) in [
+            (1, &[stage(410, 1), stage(1_180, 0)][..], 1, 1_590),
+            (10, &[stage(2_600, 0)][..], 13, 2_600),
+        ] {
+            let (idle_tx, idle_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (run_tx, mut run_rx) = tokio::sync::mpsc::unbounded_channel();
+            idle_tx.send(0).unwrap();
+            let stages = [ramp, &[stage(60_000, 0)]].concat();
+            let curve = ArrivalCurve::new(start_rate, &stages, Duration::from_secs(1));
+            let cancel = CancellationToken::new();
+            let started = Instant::now();
+            let coordinator = {
+                let (cancel, dropped) = (cancel.clone(), Arc::new(AtomicU64::new(0)));
+                thread::spawn(move || {
+                    run_coordinator(idle_rx, vec![run_tx], curve, 1, cancel, dropped)
+                })
+            };
+            // End the run well before the zero-rate stage does.
+            let due = Duration::from_millis(due_ms);
+            let canceller = thread::spawn(move || {
+                thread::sleep((due + Duration::from_secs(2)).saturating_sub(started.elapsed()));
+                cancel.cancel();
+            });
+            let mut last = Duration::ZERO;
+            let mut dispatched = 0;
+            while run_rx.blocking_recv().is_some() {
+                dispatched += 1;
+                last = started.elapsed();
+                idle_tx.send(0).unwrap();
+            }
+            canceller.join().unwrap();
+            coordinator.join().unwrap();
+            assert_eq!(dispatched, count, "{stages:?}");
+            assert!(last >= due, "{stages:?}: dispatched early, at {last:?}");
+        }
+    }
+
+    /// With no arrival due for an hour, only cancellation can end the run.
+    #[test]
+    fn cancel_ends_a_zero_rate_stage() {
+        let cancel = CancellationToken::new();
+        let remote = cancel.clone();
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            remote.cancel();
+        });
+        let summary = run_arrival_rate_on(
+            1,
+            "export default function () {}".to_string(),
+            2,
+            ArrivalCurve::constant(0, Duration::from_secs(1), FAR),
+            Arc::new(Mock200),
+            Backpressure::new(4),
+            BuiltinMetrics::new(),
+            cancel,
+            Duration::from_secs(5),
+        );
+        canceller.join().unwrap();
+        assert!(summary.duration < Duration::from_secs(5), "{summary:?}");
+        assert_eq!(summary.iterations_completed, 0);
+        assert_eq!(summary.iterations_dropped, 0);
+    }
+
+    /// Every scheduled arrival ends up in exactly one bucket, with no tolerance,
+    /// across a pause, a jump in rate and a ramp down.
+    #[test]
+    fn every_scheduled_arrival_is_accounted_for_exactly() {
+        let stages = [
+            stage(100, 200),
+            stage(60, 0),
+            stage(60, 0),
+            stage(0, 400),
+            stage(100, 400),
+            stage(100, 0),
+        ];
+        let curve = ArrivalCurve::new(100, &stages, Duration::from_secs(1));
+        let scheduled = curve.expected_arrivals(curve.total_duration()) as u64;
+        let script = r#"
+            export default function () {
+                globalThis.__n = (globalThis.__n || 0) + 1;
+                if (globalThis.__n === 9) http.get('http://hang/');
+                sleep(0.01);
+                if (globalThis.__n % 3 === 0) throw new Error('every third');
+            }
+        "#;
+        let summary = run_arrival_rate_on(
+            2,
+            script.to_string(),
+            2,
+            curve,
+            Arc::new(HangClient),
+            Backpressure::new(4),
+            BuiltinMetrics::new(),
+            CancellationToken::new(),
+            Duration::from_millis(100),
+        );
+        assert!(summary.iterations_completed > 0, "{summary:?}");
+        assert!(summary.iterations_dropped > 0, "{summary:?}");
+        assert_eq!(
+            summary.iterations_completed
+                + summary.iterations_dropped
+                + summary.iterations_errored
+                + summary.iterations_interrupted,
+            scheduled,
+            "{summary:?}"
+        );
+    }
+
+    /// A ramp step must signal only the VUs that it starts or stops. Signalling the
+    /// others would wake every parked VU on every step.
+    #[test]
+    fn ramp_signals_only_the_vus_that_change() {
+        let (wanted, mut vus): (Vec<_>, Vec<_>) =
+            (0..6).map(|_| tokio::sync::watch::channel(false)).unzip();
+        let run = |start: u32, stages: &[k6_core::config::Stage]| {
+            let schedule = VuRampSchedule::new(start, stages);
+            let cancel = CancellationToken::new();
+            run_ramp_controller(&schedule, Instant::now(), &wanted, &cancel);
+        };
+        // VUs 0 and 1 run from the start, 2 and 3 join, and 4 and 5 are never used.
+        run(2, &[stage(40, 4), stage(10, 4)]);
+        let signalled: Vec<bool> = vus.iter().map(|vu| vu.has_changed().unwrap()).collect();
+        assert_eq!(signalled, [true, true, true, true, false, false]);
+        let active: Vec<bool> = vus.iter_mut().map(|vu| *vu.borrow_and_update()).collect();
+        assert_eq!(active, signalled);
+
+        // Scaling down stops the highest first and leaves the others alone.
+        for vu in &wanted {
+            vu.send_replace(false);
+        }
+        run(4, &[stage(40, 1), stage(10, 1)]);
+        let active: Vec<bool> = vus.iter_mut().map(|vu| *vu.borrow_and_update()).collect();
+        assert_eq!(active, [true, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn watchdog_fires_only_after_the_graceful_stop() {
+        let grace = Duration::from_millis(60);
+        let fired_after = |cancel: CancellationToken, run: Duration| {
+            let token = CancellationToken::new();
+            let start = Instant::now();
+            let watchdog = spawn_hard_stop_watchdog_at(token.clone(), cancel, start + run, grace);
+            assert_eq!(wait_until(start + FAR, token.cancelled()), Some(()));
+            let elapsed = start.elapsed();
+            watchdog.finish();
+            elapsed
+        };
+        let run = Duration::from_millis(40);
+        assert!(fired_after(CancellationToken::new(), run) >= run + grace);
+        // Cancelling starts the graceful stop at once instead of in an hour.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let elapsed = fired_after(cancelled, FAR);
+        assert!(elapsed >= grace && elapsed < FAR, "{elapsed:?}");
+    }
+
+    /// `finish` joins the watchdog, so it must wake it up in either phase.
+    #[test]
+    fn finishing_releases_the_watchdog_without_firing() {
+        for cancel_first in [false, true] {
+            let (token, cancel) = (CancellationToken::new(), CancellationToken::new());
+            let deadline = Instant::now() + FAR;
+            let watchdog =
+                spawn_hard_stop_watchdog_at(token.clone(), cancel.clone(), deadline, FAR);
+            if cancel_first {
+                cancel.cancel();
+                thread::sleep(Duration::from_millis(20));
+            }
+            watchdog.finish();
+            assert!(!token.is_cancelled());
+        }
     }
 }

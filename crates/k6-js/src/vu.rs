@@ -1146,6 +1146,15 @@ mod tests {
         assert_eq!(vu.run_setup().unwrap().as_deref(), Some(r#"{"token":42}"#));
     }
 
+    /// Nothing can settle this promise, so waiting for it would never end.
+    #[test]
+    fn hook_promise_that_cannot_settle_fails_at_once() {
+        let script = "function setup() { return new Promise(() => {}); }";
+        let mut vu = QuickJsVu::new(0, script, &[]).unwrap();
+        let error = vu.run_setup().unwrap_err().to_string();
+        assert!(error.contains("still pending with no jobs left"), "{error}");
+    }
+
     #[test]
     fn setup_reports_its_own_rejection_after_an_unrelated_error() {
         let mut vu = QuickJsVu::new(

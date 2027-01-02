@@ -52,3 +52,7 @@ tokio-util = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
+
+# `getrusage` in examples/scheduler_bench.rs.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

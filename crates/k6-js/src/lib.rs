@@ -15,5 +15,6 @@ pub mod hyper_client;
 mod init_guard;
 pub mod runtime;
 pub mod vu;
+mod wait;
 
 pub mod lifecycle;

@@ -69,5 +69,9 @@ axum = "0.8"
 [profile.dev.package.rquickjs-sys]
 opt-level = 1
 
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
 [profile.bench]
 debug = true

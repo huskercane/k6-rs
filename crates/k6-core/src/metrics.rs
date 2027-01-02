@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use parking_lot::RwLock;
@@ -114,6 +115,24 @@ struct Shard {
     trends: Mutex<Families<TrendMetric>>,
 }
 
+/// The samples of all shards. A single shard is not copied, because it can hold many
+/// series for full tag sets.
+enum Merged<'a, M> {
+    InPlace(MutexGuard<'a, Families<M>>),
+    Copy(Families<M>),
+}
+
+impl<M> Deref for Merged<'_, M> {
+    type Target = Families<M>;
+
+    fn deref(&self) -> &Families<M> {
+        match self {
+            Self::InPlace(families) => families,
+            Self::Copy(families) => families,
+        }
+    }
+}
+
 /// Numbers the threads that record samples, so that consecutively started loop
 /// threads use different shards.
 fn thread_number() -> usize {
@@ -142,6 +161,7 @@ struct SelectedSeries<M> {
 
 impl<M: Merge> Family<M> {
     /// Both must come from the same registry, so that they have the same selectors.
+    /// Series for full tag sets are never sharded, so there are none to merge.
     fn merge(&mut self, other: &Self) {
         self.total.merge(&other.total);
         for (mine, theirs) in self.selected.iter_mut().zip(&other.selected) {
@@ -149,13 +169,7 @@ impl<M: Merge> Family<M> {
                 mine.aggregate.get_or_insert_with(M::new).merge(theirs);
             }
         }
-        for (tags, theirs) in &other.tagged {
-            let mine = self.tagged.entry(tags.clone());
-            mine.or_insert_with(M::new).merge(theirs);
-        }
-        if let Some(theirs) = &other.overflow {
-            self.overflow.get_or_insert_with(M::new).merge(theirs);
-        }
+        debug_assert!(other.tagged.is_empty() && other.overflow.is_none());
     }
 }
 
@@ -743,7 +757,10 @@ impl MetricsRegistry {
     }
 
     /// The samples of all shards.
-    fn merged<M: Merge>(&self, families: fn(&Shard) -> &Mutex<Families<M>>) -> Families<M> {
+    fn merged<M: Merge>(&self, families: fn(&Shard) -> &Mutex<Families<M>>) -> Merged<'_, M> {
+        if let [shard] = &*self.shards {
+            return Merged::InPlace(families(shard).lock().unwrap());
+        }
         let mut merged = Families::<M>::new();
         for shard in &self.shards {
             for (name, family) in families(shard).lock().unwrap().iter() {
@@ -755,7 +772,7 @@ impl MetricsRegistry {
                 }
             }
         }
-        merged
+        Merged::Copy(merged)
     }
 
     fn record<M: Aggregate>(
@@ -988,7 +1005,7 @@ impl MetricsRegistry {
     /// Metric totals and declared submetrics, for thresholds and summaries.
     pub fn snapshot(&self, duration_secs: f64) -> MetricsSnapshot {
         let mut snapshot = MetricsSnapshot::default();
-        for (name, family) in &self.merged(|shard| &shard.counters) {
+        for (name, family) in self.merged(|shard| &shard.counters).iter() {
             for (name, c) in family.reported(name) {
                 let rate = c.per_second(duration_secs);
                 snapshot.counters.push((name, c.value, rate));
@@ -999,12 +1016,12 @@ impl MetricsRegistry {
                 snapshot.gauges.push((name, g.value, g.min, g.max));
             }
         }
-        for (name, family) in &self.merged(|shard| &shard.rates) {
+        for (name, family) in self.merged(|shard| &shard.rates).iter() {
             for (name, r) in family.reported(name) {
                 snapshot.rates.push((name, r.rate(), r.passes, r.total));
             }
         }
-        for (name, family) in &self.merged(|shard| &shard.trends) {
+        for (name, family) in self.merged(|shard| &shard.trends).iter() {
             for (name, t) in family.reported(name) {
                 snapshot
                     .trend_histograms
@@ -1032,8 +1049,11 @@ impl MetricsRegistry {
     /// carries their statistics but not their histograms.
     pub fn snapshot_with_tagged_series(&self, duration_secs: f64) -> MetricsSnapshot {
         let mut snapshot = self.snapshot(duration_secs);
+        if self.tagged_series_limit == 0 {
+            return snapshot;
+        }
         let tagged = &mut snapshot.tagged;
-        for (name, family) in &self.merged(|shard| &shard.counters) {
+        for (name, family) in self.merged(|shard| &shard.counters).iter() {
             for (id, c) in family.tagged(name) {
                 let rate = c.per_second(duration_secs);
                 tagged.counters.push((id, c.value, rate));
@@ -1044,12 +1064,12 @@ impl MetricsRegistry {
                 tagged.gauges.push((id, g.value, g.min, g.max));
             }
         }
-        for (name, family) in &self.merged(|shard| &shard.rates) {
+        for (name, family) in self.merged(|shard| &shard.rates).iter() {
             for (id, r) in family.tagged(name) {
                 tagged.rates.push((id, r.rate(), r.passes, r.total));
             }
         }
-        for (name, family) in &self.merged(|shard| &shard.trends) {
+        for (name, family) in self.merged(|shard| &shard.trends).iter() {
             for (id, t) in family.tagged(name) {
                 tagged.trends.push((id, t.stats()));
             }

@@ -1008,7 +1008,7 @@ pub(crate) fn register_yielding_http(
     // __http._prep (cookie jar both directions) and __wrap_response (parity:
     // res.json()/.cookies).
     crate::builtin::eval::<()>(
-        &ctx,
+        ctx,
         "k6/http",
         r#"
         globalThis.http.asyncRequest = function (method, url, body, params) {

@@ -15,7 +15,7 @@ use rquickjs::Ctx;
 /// - __EXEC_TEST_ABORT (function to set abort flag)
 pub fn register(ctx: &Ctx<'_>) -> Result<()> {
     crate::builtin::eval::<()>(
-        &ctx,
+        ctx,
         "k6/execution",
         r#"
         var execution = {

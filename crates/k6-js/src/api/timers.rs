@@ -68,7 +68,7 @@ pub fn register(ctx: &Ctx<'_>, block: impl Into<HostBlock>) -> Result<()> {
     // In k6, VUs run in a blocking context (spawn_blocking), so
     // setTimeout/setInterval blocking the thread is correct behavior.
     crate::builtin::eval::<()>(
-        &ctx,
+        ctx,
         "k6/timers",
         r#"
         (function() {

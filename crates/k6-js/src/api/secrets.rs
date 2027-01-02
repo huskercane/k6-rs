@@ -26,7 +26,7 @@ pub fn register(ctx: &Ctx<'_>) -> Result<()> {
     )?;
 
     // Register the JS shim
-    crate::builtin::eval::<()>(&ctx, "k6/secrets", include_str!("secrets_shim.js"))?;
+    crate::builtin::eval::<()>(ctx, "k6/secrets", include_str!("secrets_shim.js"))?;
 
     Ok(())
 }

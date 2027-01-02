@@ -19,7 +19,7 @@ pub fn register(ctx: &Ctx<'_>, sink: ConsoleSink) -> Result<()> {
     ctx.globals()
         .set("__console_message_limit", MAX_MESSAGE_BYTES + 1)?;
     crate::builtin::eval::<()>(
-        &ctx,
+        ctx,
         "k6/console",
         r#"
         globalThis.console = (() => {

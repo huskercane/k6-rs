@@ -411,7 +411,7 @@ impl QuickJsVu {
         )?;
 
         crate::builtin::eval::<()>(
-            &ctx,
+            ctx,
             "k6/vu",
             r#"
             globalThis.open = function(path, mode) {
@@ -429,7 +429,7 @@ impl QuickJsVu {
     // PRNG / fail() have ONE source of truth — no second impl to drift.
     pub(crate) fn register_fail(ctx: &rquickjs::Ctx<'_>) -> Result<()> {
         crate::builtin::eval::<()>(
-            &ctx,
+            ctx,
             "k6/vu",
             r#"
             globalThis.fail = function(msg) {
@@ -444,7 +444,7 @@ impl QuickJsVu {
         // randomSeed() replaces Math.random with a seeded PRNG (xorshift32)
         // for reproducible test runs, matching k6 behavior.
         crate::builtin::eval::<()>(
-            &ctx,
+            ctx,
             "k6/vu",
             r#"
             globalThis.randomSeed = function(seed) {

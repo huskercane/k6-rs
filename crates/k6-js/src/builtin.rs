@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use rquickjs::{Ctx, FromJs, Value, qjs};
+use rquickjs::object::{Accessor, Property};
+use rquickjs::{Ctx, FromJs, Function, Object, Undefined, Value, qjs};
 
 /// Bytecode by source text. Bounded, as only source text in this crate gets here.
 type Cache = Mutex<HashMap<&'static str, Arc<[u8]>>>;
@@ -36,6 +37,88 @@ pub(crate) fn eval<'js, V: FromJs<'js>>(
         }
     };
     V::from_js(ctx, run(ctx, &bytecode)?)
+}
+
+/// A part of the API that is set up when a script first uses one of its globals, as
+/// most scripts never do.
+#[derive(Clone, Copy)]
+pub(crate) struct LazyApi {
+    pub(crate) globals: &'static [&'static str],
+    /// Names and source texts to run in order. They must assign all `globals` as
+    /// properties of `globalThis`.
+    pub(crate) scripts: &'static [(&'static str, &'static str)],
+}
+
+impl LazyApi {
+    pub(crate) fn register(self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+        for name in self.globals {
+            self.define(ctx, name)?;
+        }
+        Ok(())
+    }
+
+    fn define<'js>(self, ctx: &Ctx<'js>, name: &'static str) -> rquickjs::Result<()> {
+        let load = Accessor::new(
+            move |ctx: Ctx<'js>| self.load(&ctx, name),
+            move |ctx: Ctx<'js>, value: Value<'js>| set_plain(&ctx, name, value),
+        );
+        ctx.globals().prop(name, load.configurable().enumerable())
+    }
+
+    fn load<'js>(self, ctx: &Ctx<'js>, requested: &str) -> rquickjs::Result<Value<'js>> {
+        let globals = ctx.globals();
+        // The script may have defined one of the names itself. Those stay.
+        let describe: Function = globals
+            .get::<_, Object>("Object")?
+            .get("getOwnPropertyDescriptor")?;
+        let mut pending = Vec::new();
+        let mut replaced = Vec::new();
+        for name in self.globals {
+            let property: Option<Object> = describe.call((globals.clone(), *name))?;
+            match property {
+                Some(property) if property.get::<_, Value>("get")?.is_function() => {
+                    pending.push(*name);
+                }
+                Some(_) => replaced.push((*name, Some(globals.get::<_, Value>(*name)?))),
+                None => replaced.push((*name, None)),
+            }
+        }
+        let run_scripts = || {
+            // The scripts must not trigger loading again.
+            for name in &pending {
+                set_plain(ctx, name, Undefined.into_value(ctx.clone()))?;
+            }
+            self.scripts
+                .iter()
+                .try_for_each(|(name, source)| eval::<()>(ctx, name, source))
+        };
+        let result = run_scripts();
+        for (name, value) in replaced {
+            match value {
+                // Assign, as a declared function cannot be redefined.
+                Some(value) => globals.set(name, value)?,
+                None => globals.remove(name)?,
+            }
+        }
+        if let Err(error) = result {
+            // For example out of stack. A later use may succeed. Keep the exception,
+            // as defining properties may replace it.
+            let exception = ctx.catch();
+            for name in pending {
+                self.define(ctx, name)?;
+            }
+            return Err(match error {
+                rquickjs::Error::Exception => ctx.throw(exception),
+                error => error,
+            });
+        }
+        globals.get(requested)
+    }
+}
+
+fn set_plain<'js>(ctx: &Ctx<'js>, name: &str, value: Value<'js>) -> rquickjs::Result<()> {
+    let property = Property::from(value).writable().configurable().enumerable();
+    ctx.globals().prop(name, property)
 }
 
 fn compile(ctx: &Ctx<'_>, name: &str, source: &str) -> rquickjs::Result<Arc<[u8]>> {
@@ -103,6 +186,8 @@ unsafe fn owned<'js>(ctx: &Ctx<'js>, value: qjs::JSValue) -> rquickjs::Result<Va
 
 #[cfg(test)]
 mod tests {
+    use rquickjs::CatchResultExt;
+
     use super::*;
     use crate::runtime::{create_context, create_runtime};
 
@@ -124,6 +209,69 @@ mod tests {
                 );
             });
         }
+    }
+
+    const PAIR: LazyApi = LazyApi {
+        globals: &["first", "second"],
+        scripts: &[(
+            "pair",
+            "globalThis.loads = (globalThis.loads || 0) + 1;
+             if (globalThis.broken) throw new Error('broken');
+             globalThis.first = { id: 1 }; globalThis.second = { id: 2 };",
+        )],
+    };
+
+    fn with_pair(script: &str) -> String {
+        let context = create_context(&create_runtime().unwrap()).unwrap();
+        context.with(|ctx| {
+            PAIR.register(&ctx).unwrap();
+            ctx.eval(script)
+                .catch(&ctx)
+                .unwrap_or_else(|error| panic!("{script}: {error}"))
+        })
+    }
+
+    #[test]
+    fn a_lazy_api_loads_once_on_first_use() {
+        assert_eq!(with_pair("String(globalThis.loads)"), "undefined");
+        assert_eq!(
+            with_pair("first.tag = 'kept'; [second.id, first.id, first.tag, loads].join()"),
+            "2,1,kept,1"
+        );
+        assert_eq!(
+            with_pair("typeof second + Object.keys(globalThis).includes('first')"),
+            "objecttrue"
+        );
+    }
+
+    #[test]
+    fn a_script_can_use_the_name_of_a_lazy_api() {
+        for own in [
+            "first = 'own';",
+            "var first = 'own';",
+            "const first = 'own';",
+            "function first() {} first = 'own';",
+        ] {
+            assert_eq!(
+                with_pair(&format!("{own} [second.id, first].join()")),
+                "2,own",
+                "{own}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_deleted_lazy_api_stays_deleted() {
+        let script = "delete globalThis.first; [second.id, typeof first].join()";
+        assert_eq!(with_pair(script), "2,undefined");
+    }
+
+    #[test]
+    fn a_lazy_api_that_failed_to_load_is_tried_again() {
+        let script = "globalThis.broken = true; let message;
+             try { first } catch (e) { message = e.message; }
+             broken = false; [message, first.id, second.id, loads].join()";
+        assert_eq!(with_pair(script), "broken,1,2,2");
     }
 
     #[test]

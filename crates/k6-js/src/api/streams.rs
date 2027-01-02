@@ -5,7 +5,11 @@ use rquickjs::Ctx;
 ///
 /// Provides: ReadableStream, WritableStream, TransformStream (Web Streams API)
 pub fn register(ctx: &Ctx<'_>) -> Result<()> {
-    crate::builtin::eval::<()>(&ctx, "k6/streams", include_str!("streams_shim.js"))?;
+    crate::builtin::LazyApi {
+        globals: &["ReadableStream", "WritableStream", "TransformStream"],
+        scripts: &[("k6/streams", include_str!("streams_shim.js"))],
+    }
+    .register(ctx)?;
     Ok(())
 }
 

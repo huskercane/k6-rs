@@ -22,7 +22,7 @@ pub fn register(ctx: &Ctx<'_>) -> Result<()> {
 /// one so CG-2's tree assembly is a pure summary-time concern.
 pub fn register_with_metrics(ctx: &Ctx<'_>, metrics: Option<BuiltinMetrics>) -> Result<()> {
     crate::builtin::eval::<()>(
-        &ctx,
+        ctx,
         "k6/check",
         r#"
         if (typeof globalThis.__current_group_path !== 'string') {
@@ -108,7 +108,7 @@ pub fn register_group_with_metrics(ctx: &Ctx<'_>, metrics: Option<BuiltinMetrics
     )?;
 
     crate::builtin::eval::<()>(
-        &ctx,
+        ctx,
         "k6/check",
         r#"
         if (typeof globalThis.__current_group_path !== 'string') {

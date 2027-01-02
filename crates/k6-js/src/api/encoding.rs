@@ -54,7 +54,7 @@ pub fn register(ctx: &Ctx<'_>) -> Result<()> {
 
     // JS wrappers that match k6 API
     crate::builtin::eval::<()>(
-        &ctx,
+        ctx,
         "k6/encoding",
         r#"
         globalThis.b64encode = function(input, encoding) {

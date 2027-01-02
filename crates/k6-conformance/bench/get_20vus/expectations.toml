@@ -1,0 +1,2 @@
+[requests]
+"GET /get" = 50000

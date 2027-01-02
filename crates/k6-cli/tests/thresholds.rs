@@ -428,3 +428,44 @@ fn threshold_fields_of_the_wrong_type_are_always_rejected() {
         }
     }
 }
+
+/// The exit code only says that some threshold failed. The export and handleSummary()
+/// say which one, as in the data that k6 passes to handleSummary().
+#[test]
+fn summaries_report_the_outcome_of_each_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("test.js");
+    let export = dir.path().join("summary.json");
+    std::fs::write(
+        &script,
+        "import { Counter } from 'k6/metrics';
+         const c = new Counter('orders');
+         export const options = { vus: 1, iterations: 1, thresholds: {
+             orders: ['count==3', 'count<1'], 'orders{ region: \"west\" }': ['count==1'],
+         } };
+         export default function () { c.add(1, { region: 'west' }); c.add(2); }
+         export function handleSummary(data) { return { stdout: JSON.stringify(data) }; }",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_k6-rs"))
+        .arg("run")
+        .arg("--summary-export")
+        .arg(&export)
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(FAIL));
+    for json in [std::fs::read(&export).unwrap(), output.stdout] {
+        let summary: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let metrics = &summary["metrics"];
+        assert_eq!(
+            metrics["orders"]["thresholds"],
+            serde_json::json!({ "count==3": { "ok": true }, "count<1": { "ok": false } })
+        );
+        assert_eq!(
+            metrics["orders{region:west}"]["thresholds"],
+            serde_json::json!({ "count==1": { "ok": true } })
+        );
+        assert!(metrics["iterations"].get("thresholds").is_none());
+    }
+}

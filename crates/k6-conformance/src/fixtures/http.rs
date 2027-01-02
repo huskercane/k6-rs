@@ -4,29 +4,58 @@
 //! Fresh state per binary invocation — the runner calls `start()` once per
 //! script-side, never sharing an instance between the two runners.
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use axum::Router;
-use axum::extract::Path;
+use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::Response;
 use axum::routing::get;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+/// What the server saw. It is counted here, not by the engine under test, so it
+/// shows requests that an engine claims but never sent, and the reverse.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct ServerTotals {
+    /// Requests that arrived, by method and path (`GET /get`).
+    pub arrivals: BTreeMap<String, u64>,
+    /// Responses, by method and status (`GET 200`).
+    pub responses: BTreeMap<String, u64>,
+}
+
+type SharedTotals = Arc<Mutex<ServerTotals>>;
+
+async fn record(State(totals): State<SharedTotals>, request: Request, next: Next) -> Response {
+    let method = request.method().to_string();
+    let arrival = format!("{method} {}", request.uri().path());
+    *totals.lock().unwrap().arrivals.entry(arrival).or_default() += 1;
+    let response = next.run(request).await;
+    let key = format!("{method} {}", response.status().as_u16());
+    *totals.lock().unwrap().responses.entry(key).or_default() += 1;
+    response
+}
+
 pub struct HttpFixture {
     pub base_url: String,
+    totals: SharedTotals,
     cancel: CancellationToken,
     handle: JoinHandle<()>,
 }
 
 impl HttpFixture {
     pub async fn start() -> Result<Self> {
+        let totals = SharedTotals::default();
         let app = Router::new()
             .route("/get", get(get_handler))
             .route("/status/{code}", get(status_handler))
-            .route("/delay/{ms}", get(delay_handler));
+            .route("/delay/{ms}", get(delay_handler))
+            .layer(axum::middleware::from_fn_with_state(totals.clone(), record));
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -46,14 +75,17 @@ impl HttpFixture {
 
         Ok(Self {
             base_url,
+            totals,
             cancel,
             handle,
         })
     }
 
-    pub async fn stop(self) {
+    /// Stop the server and return what it saw.
+    pub async fn stop(self) -> ServerTotals {
         self.cancel.cancel();
         let _ = self.handle.await;
+        std::mem::take(&mut *self.totals.lock().unwrap())
     }
 }
 
@@ -95,7 +127,16 @@ mod tests {
                 .expect("GET /status");
             assert_eq!(resp.status().as_u16(), code);
         }
-        f.stop().await;
+        reqwest::Client::new()
+            .post(format!("{}/unknown", f.base_url))
+            .send()
+            .await
+            .unwrap();
+        let totals = f.stop().await;
+        assert_eq!(totals.arrivals["GET /status/204"], 1);
+        assert_eq!(totals.arrivals["POST /unknown"], 1);
+        assert_eq!(totals.responses["GET 500"], 1);
+        assert_eq!(totals.responses["POST 404"], 1);
     }
 
     #[tokio::test]

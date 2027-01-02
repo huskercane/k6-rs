@@ -20,7 +20,7 @@ pub fn diff(
     }
     if let Some(detail) = check_tolerance("rate", a_rate, b_rate, &tol.rate) {
         out.push(DiffFinding {
-            kind: FindingKind::Drift,
+            kind: FindingKind::Timing,
             selector: selector.into(),
             detail,
         });

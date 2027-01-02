@@ -1,6 +1,13 @@
 [run]
 expected_exit_code = 0
 
+# What the server must see on each side.
+[requests]
+"GET /get" = 100
+
+[thresholds.http_req_duration]
+"p(99)<5000" = true
+
 [tolerances]
 default_counter = "exact"
 # Wider trend tolerance: 100 iterations on localhost still has tail variance
@@ -14,8 +21,6 @@ default_trend = "relative:0.30"
 "data_sent"   = { count = "relative:0.10", rate = "relative:0.50" }
 "data_received" = { count = "relative:0.10", rate = "relative:0.50" }
 
-[known_drift]
-# Same architectural asymmetries as 01_http_get — upstream's --summary-export
-# omits gauges; k6-rs emits them.
-"vus" = "upstream --summary-export does not emit gauges; k6-rs does (engine schema asymmetry)"
+[optional]
+"vus" = "k6 samples it once per second, and this run may be shorter"
 "vus_max" = "same as vus"

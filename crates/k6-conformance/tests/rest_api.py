@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Black-box REST assertions; run against k6 v2.0.0 and k6-rs separately.
+"""Black-box REST assertions; run against Grafana k6 and k6-rs separately.
 python3 crates/k6-conformance/tests/rest_api.py --bin target/debug/k6-rs
+Expectations that depend on the k6 version are listed in expected_status().
 No Python dependencies. Each process owns a temporary script and loopback port.
 """
 import argparse
 import concurrent.futures
 import hashlib
 import json
+import re
 import socket
 import subprocess
 import tempfile
@@ -20,6 +22,16 @@ from pathlib import Path
 def check(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+def expected_status(binary: str) -> dict[str, object]:
+    """Status attributes of a paused run. k6-rs implements the API of k6 v2.0."""
+    status: dict[str, object] = {"status": 4, "paused": True, "vus": 0, "vus-max": 2, "stopped": False, "running": False, "tainted": False}
+    version = subprocess.run([binary, "--version"], capture_output=True, text=True, check=True).stdout
+    upstream = re.match(r"k6 v(\d+)\.(\d+)", version)
+    if upstream and (int(upstream[1]), int(upstream[2])) >= (2, 3):
+        status["execution_result"] = None
+    return status
 
 
 class Run:
@@ -94,7 +106,7 @@ export function teardown(data) { if (data.token !== 42) throw Error('wrong teard
     try:
         status = run.req("GET", "/v1/status")["data"]
         check(status["type"] == "status" and status["id"] == "default", status)
-        check(status["attributes"] == {"status": 4, "paused": True, "vus": 0, "vus-max": 2, "stopped": False, "running": False, "tainted": False}, status)
+        check(status["attributes"] == expected_status(binary), status)
         check(run.req("GET", "/v1/setup")["data"]["attributes"] == {}, "absent setup data")
         check(run.req("PUT", "/v1/setup", "null")["data"]["attributes"] == {"data": None}, "explicit null")
         check(run.req("PUT", "/v1/setup", "")["data"]["attributes"] == {}, "clear data")

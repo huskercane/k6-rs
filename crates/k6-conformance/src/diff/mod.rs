@@ -5,6 +5,8 @@
 //! CanonicalRun. Both sides are interchangeable inputs; the diff is symmetric.
 
 pub mod counters;
+pub mod gauges;
+pub mod rates;
 pub mod trends;
 
 use crate::canonical::{CanonicalEventStream, CanonicalMetricKind, CanonicalRun};
@@ -23,6 +25,18 @@ pub enum FindingKind {
     MissingMetric,
     /// Numeric drift beyond tolerance.
     Drift,
+    /// A duration or throughput beyond tolerance. It depends on the machine and its
+    /// load, so it is reported apart from the other findings and does not fail a run.
+    Timing,
+    /// A threshold had a different outcome than expected, or none.
+    Threshold,
+    /// The requests that the server saw are not those the script should send, or not
+    /// those the client reported.
+    Requests,
+    /// The client reported requests that failed.
+    FailedRequests,
+    /// A run produced no usable results.
+    NoResults,
     /// Exit code mismatch.
     ExitCode,
     /// Metric type mismatch (e.g. counter vs trend with same name).
@@ -102,11 +116,13 @@ pub fn diff(left: &CanonicalRun, right: &CanonicalRun, exp: &Expectations) -> Ve
         }
         match (left.metrics.get(sel), right.metrics.get(sel)) {
             (None, Some(_)) | (Some(_), None) => {
-                out.push(DiffFinding {
-                    kind: FindingKind::MissingMetric,
-                    selector: sel.clone(),
-                    detail: "present on only one side".into(),
-                });
+                if !exp.may_be_absent(sel) {
+                    out.push(DiffFinding {
+                        kind: FindingKind::MissingMetric,
+                        selector: sel.clone(),
+                        detail: "present on only one side".into(),
+                    });
+                }
             }
             (Some(l), Some(r)) => {
                 let tol = exp.tolerance_for(sel);
@@ -124,9 +140,31 @@ pub fn diff(left: &CanonicalRun, right: &CanonicalRun, exp: &Expectations) -> Ve
                     (CanonicalMetricKind::Trend(lt), CanonicalMetricKind::Trend(rt)) => {
                         out.extend(trends::diff(sel, lt, rt, &tol))
                     }
-                    // Gauge/Rate not in spike scope.
-                    (CanonicalMetricKind::Gauge { .. }, CanonicalMetricKind::Gauge { .. }) => {}
-                    (CanonicalMetricKind::Rate { .. }, CanonicalMetricKind::Rate { .. }) => {}
+                    (
+                        CanonicalMetricKind::Gauge { value, min, max },
+                        CanonicalMetricKind::Gauge {
+                            value: rv,
+                            min: rmin,
+                            max: rmax,
+                        },
+                    ) => out.extend(gauges::diff(sel, (*value, *min, *max), (*rv, *rmin, *rmax))),
+                    (
+                        CanonicalMetricKind::Rate {
+                            rate,
+                            passes,
+                            fails,
+                        },
+                        CanonicalMetricKind::Rate {
+                            rate: rr,
+                            passes: rp,
+                            fails: rf,
+                        },
+                    ) => out.extend(rates::diff(
+                        sel,
+                        (*rate, *passes, *fails),
+                        (*rr, *rp, *rf),
+                        &tol,
+                    )),
                     _ => out.push(DiffFinding {
                         kind: FindingKind::KindMismatch,
                         selector: sel.clone(),
@@ -251,6 +289,7 @@ pub(crate) fn diff_event_streams(
             continue;
         }
         match (left.metric_defs.get(name), right.metric_defs.get(name)) {
+            (None, Some(_)) | (Some(_), None) if exp.may_be_absent(name) => {}
             (None, Some(_)) | (Some(_), None) => out.push(DiffFinding {
                 kind: FindingKind::MissingMetricDef,
                 selector: name.clone(),
@@ -289,16 +328,14 @@ pub(crate) fn diff_event_streams(
     count_names.sort();
     count_names.dedup();
     for name in count_names {
-        if exp.is_known_drift(name) {
+        if exp.is_known_drift(name) || gauges::sampled_by_engine(name) {
             continue;
         }
         let l = *left.sample_counts.get(name).unwrap_or(&0);
         let r = *right.sample_counts.get(name).unwrap_or(&0);
-        // Sample counts are integer-valued — use the `count` tolerance
-        // from the script's expectations (matches the counter-metric
-        // tolerance dimension; trends/rates would use different fields).
         let profile = exp.tolerance_for(name);
-        if let Some(detail) = check_tolerance("sample_count", l as f64, r as f64, &profile.count) {
+        if let Some(detail) = check_tolerance("sample_count", l as f64, r as f64, &profile.samples)
+        {
             out.push(DiffFinding {
                 kind: FindingKind::SampleCountMismatch,
                 selector: name.clone(),
@@ -370,7 +407,7 @@ mod tests {
         // export private fields just for tests.
         use std::io::Write;
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
-        writeln!(tmp, "[run]\nexpected_exit_code = 0").unwrap();
+        writeln!(tmp, "[requests]").unwrap();
         Expectations::load(tmp.path()).unwrap()
     }
 
@@ -549,5 +586,54 @@ mod tests {
             .find(|f| f.kind == FindingKind::MissingCheck)
             .expect("MissingCheck finding present");
         assert_eq!(f.selector, "::ok");
+    }
+
+    fn run_with_metric(name: &str, kind: CanonicalMetricKind) -> CanonicalRun {
+        let metric = crate::canonical::CanonicalMetric {
+            name: name.into(),
+            tags: BTreeMap::new(),
+            kind,
+        };
+        CanonicalRun {
+            metrics: [(name.to_string(), metric)].into(),
+            ..CanonicalRun::default()
+        }
+    }
+
+    #[test]
+    fn rates_compare_numerator_and_denominator() {
+        let run = |passes: u64, fails: u64| {
+            let rate = passes as f64 / (passes + fails) as f64;
+            let kind = CanonicalMetricKind::Rate {
+                rate,
+                passes,
+                fails,
+            };
+            run_with_metric("http_req_failed", kind)
+        };
+        let fields = |a: &CanonicalRun, b: &CanonicalRun| -> Vec<String> {
+            diff(a, b, &empty_exp())
+                .iter()
+                .map(|f| f.detail.split(':').next().unwrap().to_string())
+                .collect()
+        };
+        assert!(fields(&run(1, 9), &run(1, 9)).is_empty());
+        // Both are 0%, but a request is missing.
+        assert_eq!(fields(&run(0, 10), &run(0, 9)), ["total"]);
+        assert_eq!(fields(&run(0, 10), &run(1, 9)), ["passes", "rate"]);
+    }
+
+    #[test]
+    fn gauges_compare_only_what_does_not_depend_on_the_sampling() {
+        let count = |name: &str, a: (f64, f64, f64), b: (f64, f64, f64)| {
+            let run = |(value, min, max)| {
+                run_with_metric(name, CanonicalMetricKind::Gauge { value, min, max })
+            };
+            diff(&run(a), &run(b), &empty_exp()).len()
+        };
+        assert_eq!(count("vus", (5.0, 5.0, 5.0), (0.0, 0.0, 5.0)), 0);
+        assert_eq!(count("vus", (5.0, 5.0, 5.0), (0.0, 0.0, 4.0)), 1);
+        assert_eq!(count("vus_max", (5.0, 5.0, 5.0), (0.0, 0.0, 5.0)), 2);
+        assert_eq!(count("depth", (5.0, 5.0, 5.0), (0.0, 0.0, 5.0)), 2);
     }
 }

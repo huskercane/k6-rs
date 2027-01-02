@@ -25,6 +25,8 @@ pub struct RunArtifacts {
     pub summary_export_path: std::path::PathBuf,
     /// Process exit code.
     pub exit_code: i32,
+    /// From spawn to exit.
+    pub wall: std::time::Duration,
 }
 
 /// Adapter trait: each implementation owns parsing one runner's shapes.

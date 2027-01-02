@@ -42,6 +42,27 @@ enum Cmd {
         #[arg(long)]
         report_json: Option<String>,
     },
+    /// Time both binaries on the same fixed amount of work. Needs release builds. Runs
+    /// in which a request was lost or failed are kept in the report but not in the results.
+    Bench {
+        #[arg(long)]
+        upstream_bin: Option<String>,
+
+        /// Defaults to env K6RS_BIN or target/release/k6-rs.
+        #[arg(long)]
+        k6rs_bin: Option<String>,
+
+        #[arg(long, default_value = "crates/k6-conformance/bench")]
+        scripts_dir: String,
+
+        /// Pairs of runs per script. The order within the pairs alternates.
+        #[arg(long, default_value_t = 5)]
+        repeat: usize,
+
+        /// Where to write the JSON report.
+        #[arg(long)]
+        report_json: std::path::PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -69,6 +90,26 @@ async fn main() -> Result<()> {
                 report_json: report_json.map(std::path::PathBuf::from),
             };
             k6_conformance::runner::run(cfg).await
+        }
+        Cmd::Bench {
+            upstream_bin,
+            k6rs_bin,
+            scripts_dir,
+            repeat,
+            report_json,
+        } => {
+            let cfg = k6_conformance::bench::Config {
+                upstream_bin: upstream_bin
+                    .or_else(|| std::env::var("K6_BIN").ok())
+                    .unwrap_or_else(|| "k6".into()),
+                k6rs_bin: k6rs_bin
+                    .or_else(|| std::env::var("K6RS_BIN").ok())
+                    .unwrap_or_else(|| "target/release/k6-rs".into()),
+                scripts_dir: scripts_dir.into(),
+                repeat,
+                report_json,
+            };
+            k6_conformance::bench::run(cfg).await
         }
     }
 }

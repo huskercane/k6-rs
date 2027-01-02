@@ -1036,8 +1036,8 @@ async fn run_test(
 
     // Export summary as JSON if --summary-export is set
     if let Some(ref path) = cli.summary_export {
-        let summary_data =
-            k6_core::summary::build_summary_data(&snapshot, total_duration);
+        let summary_data = k6_core::summary::build_summary_data(&snapshot, total_duration)
+            .with_thresholds(threshold_results.as_ref());
         let json = serde_json::to_string_pretty(&summary_data)?;
         std::fs::write(path, &json).with_context(|| format!("writing summary export to {path}"))?;
         eprintln!("  summary exported to {path}");
@@ -1064,8 +1064,8 @@ async fn run_test(
                 BatchLimits::from(&test_config),
             )?;
             if summary_vu.has_handle_summary() {
-                let summary_data =
-                    k6_core::summary::build_summary_data(&snapshot, total_duration);
+                let summary_data = k6_core::summary::build_summary_data(&snapshot, total_duration)
+                    .with_thresholds(threshold_results.as_ref());
                 let data_json = serde_json::to_string(&summary_data)?;
                 match summary_vu.run_handle_summary(&data_json) {
                     Ok(outputs) => {

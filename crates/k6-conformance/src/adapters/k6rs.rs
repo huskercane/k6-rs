@@ -1,12 +1,8 @@
 //! k6-rs adapter.
 //!
 //! k6-rs `--summary-export` writes `k6_core::summary::SummaryData`, which today
-//! exposes `{metrics, root_group, state}` with `metrics[name].values` shaped
-//! similarly to upstream (count/avg/min/med/max/p(90)/p(95) for trends — no
-//! p(99) yet; this is the CG-pre P0 gap).
-//!
-//! Spike scope: counters + trends only, summary-export only. The periodic
-//! `--out json` stream is wired in later when sink parity work begins.
+//! exposes `{metrics, root_group, state}`. It has the shape of the data that k6
+//! passes to handleSummary(), so thresholds are `{"expr": {"ok": bool}}`.
 
 use std::collections::BTreeMap;
 
@@ -24,12 +20,12 @@ pub struct K6rsAdapter;
 impl Adapter for K6rsAdapter {
     fn adapt(&self, artifacts: &RunArtifacts) -> Result<CanonicalRun> {
         let raw = read_to_string(&artifacts.summary_export_path)?;
-        let (summary, metrics, checks, groups) =
+        let (summary, metrics, checks, groups, thresholds) =
             parse(&raw).context("parsing k6-rs summary export")?;
 
         Ok(CanonicalRun {
             metrics,
-            thresholds: Vec::new(),
+            thresholds,
             summary,
             exit_code: artifacts.exit_code,
             checks,
@@ -67,7 +63,16 @@ struct K6rsMetricEntry {
     metric_type: String,
     #[serde(default)]
     values: BTreeMap<String, f64>,
+    #[serde(default)]
+    thresholds: BTreeMap<String, K6rsThreshold>,
 }
+
+#[derive(Debug, Deserialize)]
+struct K6rsThreshold {
+    ok: bool,
+}
+
+type Thresholds = BTreeMap<String, BTreeMap<String, bool>>;
 
 fn parse(
     s: &str,
@@ -76,6 +81,7 @@ fn parse(
     BTreeMap<String, CanonicalMetric>,
     BTreeMap<String, CanonicalCheck>,
     BTreeMap<String, CanonicalGroup>,
+    Thresholds,
 )> {
     let parsed: K6rsSummary = serde_json::from_str(s).context("decoding summary JSON")?;
     let summary = CanonicalSummary {
@@ -89,8 +95,14 @@ fn parse(
     }
 
     let mut out = BTreeMap::new();
+    let mut thresholds = Thresholds::new();
     for (raw_name, entry) in parsed.metrics {
         let (name, tags) = split_selector(&raw_name);
+        let selector = selector_string(&name, &tags);
+        if !entry.thresholds.is_empty() {
+            let outcomes = entry.thresholds.into_iter().map(|(e, t)| (e, t.ok));
+            thresholds.insert(selector.clone(), outcomes.collect());
+        }
         let kind = match entry.metric_type.as_str() {
             "counter" => CanonicalMetricKind::Counter {
                 count: *entry.values.get("count").unwrap_or(&0.0),
@@ -119,10 +131,9 @@ fn parse(
             },
             _ => continue,
         };
-        let selector = selector_string(&name, &tags);
         out.insert(selector, CanonicalMetric { name, tags, kind });
     }
-    Ok((summary, out, checks, groups))
+    Ok((summary, out, checks, groups, thresholds))
 }
 
 /// CG-5: delegate to the shared `k6_core::selector` parser. The local impl
@@ -157,7 +168,7 @@ mod tests {
             "root_group": { "name": "", "path": "" },
             "state": { "is_std_out_tty": false, "test_run_duration_ms": 1234.5 }
         }"#;
-        let (sum, m, checks, groups) = parse(s).unwrap();
+        let (sum, m, checks, groups, _) = parse(s).unwrap();
         assert_eq!(sum.duration_ms, 1234.5);
         assert!(matches!(
             m["http_reqs"].kind,
@@ -199,7 +210,7 @@ mod tests {
             },
             "state": { "is_std_out_tty": false, "test_run_duration_ms": 100.0 }
         }"#;
-        let (_, _, checks, groups) = parse(s).unwrap();
+        let (_, _, checks, groups, _) = parse(s).unwrap();
         assert_eq!(checks.len(), 2);
         let h = &checks["::is healthy"];
         assert_eq!(h.group_path, "");

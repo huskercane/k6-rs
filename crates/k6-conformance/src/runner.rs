@@ -12,8 +12,9 @@ use crate::adapters::{
 use crate::canonical::{CanonicalEventStream, CanonicalRun, Reliability, SideReliability};
 use crate::diff::{DiffFinding, FindingKind, diff};
 use crate::expectations::Expectations;
-use crate::fixtures::http::HttpFixture;
-use crate::report::ScriptReport;
+use crate::fixtures::http::{HttpFixture, ServerTotals};
+use crate::report::{Binaries, ScriptReport, SideEvidence};
+use crate::traffic;
 
 pub struct Config {
     pub upstream_bin: String,
@@ -33,14 +34,33 @@ pub async fn run(cfg: Config) -> Result<()> {
         anyhow::bail!("no scripts matched in {}", cfg.scripts_dir.display());
     }
 
+    let binaries = Binaries {
+        upstream: version(&cfg.upstream_bin)?,
+        k6rs: version(&cfg.k6rs_bin)?,
+        k6rs_http_client: cfg.k6rs_http_client.clone(),
+    };
+    println!("{} vs {}", binaries.upstream, binaries.k6rs);
+
     let mut reports = Vec::new();
     for script in scripts {
-        let report = run_one(&cfg, &script).await?;
+        // A crashed engine must not hide the results of the other scripts.
+        let report = run_one(&cfg, &script)
+            .await
+            .unwrap_or_else(|error| ScriptReport {
+                name: script.name.clone(),
+                findings: vec![DiffFinding {
+                    kind: FindingKind::NoResults,
+                    selector: "<run>".into(),
+                    detail: format!("{error:#}"),
+                }],
+                reliability: None,
+                sides: Default::default(),
+            });
         reports.push(report);
     }
 
     if let Some(path) = &cfg.report_json {
-        let json = crate::report::build_json_report(&reports);
+        let json = crate::report::build_json_report(binaries, &reports);
         let f = std::fs::File::create(path)
             .with_context(|| format!("creating report-json file {}", path.display()))?;
         serde_json::to_writer_pretty(f, &json).context("serializing JSON report")?;
@@ -53,13 +73,23 @@ pub async fn run(cfg: Config) -> Result<()> {
     Ok(())
 }
 
-struct ScriptDef {
-    name: String,
-    script_path: PathBuf,
-    expectations_path: PathBuf,
+/// The version that a binary reports, on one line.
+pub(crate) fn version(bin: &str) -> Result<String> {
+    let output = Command::new(bin)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("running {bin} --version"))?;
+    anyhow::ensure!(output.status.success(), "{bin} --version failed");
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn discover_scripts(root: &Path, filter: Option<&str>) -> Result<Vec<ScriptDef>> {
+pub(crate) struct ScriptDef {
+    pub(crate) name: String,
+    pub(crate) script_path: PathBuf,
+    pub(crate) expectations_path: PathBuf,
+}
+
+pub(crate) fn discover_scripts(root: &Path, filter: Option<&str>) -> Result<Vec<ScriptDef>> {
     let mut out = Vec::new();
     let entries = std::fs::read_dir(root)
         .with_context(|| format!("reading scripts dir {}", root.display()))?;
@@ -76,9 +106,10 @@ fn discover_scripts(root: &Path, filter: Option<&str>) -> Result<Vec<ScriptDef>>
         }
         let script_path = entry.path().join("script.js");
         let expectations_path = entry.path().join("expectations.toml");
-        if !script_path.exists() || !expectations_path.exists() {
-            continue;
-        }
+        anyhow::ensure!(
+            script_path.exists() && expectations_path.exists(),
+            "{name} needs script.js and expectations.toml"
+        );
         out.push(ScriptDef {
             name,
             script_path,
@@ -95,22 +126,24 @@ async fn run_one(cfg: &Config, script: &ScriptDef) -> Result<ScriptReport> {
 
     // Fresh fixture per binary. Stateful fixtures (counters, connection state)
     // must not leak from one runner into the other.
-    let upstream_artifacts = invoke_against_fresh_fixture(
+    let (upstream_artifacts, upstream_server) = invoke_against_fresh_fixture(
         &cfg.upstream_bin,
         &script.script_path,
         &exp,
         workdir.path(),
         "upstream",
         None,
+        true,
     )
     .await?;
-    let k6rs_artifacts = invoke_against_fresh_fixture(
+    let (k6rs_artifacts, k6rs_server) = invoke_against_fresh_fixture(
         &cfg.k6rs_bin,
         &script.script_path,
         &exp,
         workdir.path(),
         "k6rs",
         Some(cfg.k6rs_http_client.as_str()),
+        true,
     )
     .await?;
 
@@ -138,42 +171,30 @@ async fn run_one(cfg: &Config, script: &ScriptDef) -> Result<ScriptReport> {
     // stream.
     findings.splice(0..0, pre_diff_findings);
 
-    if left.exit_code != exp.expected_exit_code {
-        findings.push(DiffFinding {
-            kind: crate::diff::FindingKind::ExitCode,
-            selector: "<upstream>".into(),
-            detail: format!(
-                "upstream exit {} != expected {}",
-                left.exit_code, exp.expected_exit_code
-            ),
-        });
-    }
-    if right.exit_code != exp.expected_exit_code {
-        findings.push(DiffFinding {
-            kind: crate::diff::FindingKind::ExitCode,
-            selector: "<k6rs>".into(),
-            detail: format!(
-                "k6-rs exit {} != expected {}",
-                right.exit_code, exp.expected_exit_code
-            ),
-        });
-    }
+    findings.extend(traffic::verify("upstream", &left, &upstream_server, &exp));
+    findings.extend(traffic::verify("k6rs", &right, &k6rs_server, &exp));
 
     Ok(ScriptReport {
         name: script.name.clone(),
         findings,
         reliability,
+        sides: [
+            ("upstream", SideEvidence::new(left, upstream_server)),
+            ("k6rs", SideEvidence::new(right, k6rs_server)),
+        ]
+        .into(),
     })
 }
 
-async fn invoke_against_fresh_fixture(
+pub(crate) async fn invoke_against_fresh_fixture(
     bin: &str,
     script: &Path,
     exp: &Expectations,
     workdir: &Path,
     tag: &str,
     k6rs_http_client: Option<&str>,
-) -> Result<RunArtifacts> {
+    record_samples: bool,
+) -> Result<(RunArtifacts, ServerTotals)> {
     let fixture = HttpFixture::start().await?;
     let url = fixture.base_url.clone();
     // Run the (blocking) subprocess on a blocking task so we don't stall the runtime.
@@ -192,12 +213,12 @@ async fn invoke_against_fresh_fixture(
             &tag,
             &exp,
             k6rs_http_client.as_deref(),
+            record_samples,
         )
     })
     .await
     .context("subprocess task panicked")??;
-    fixture.stop().await;
-    Ok(artifacts)
+    Ok((artifacts, fixture.stop().await))
 }
 
 fn invoke_binary(
@@ -208,16 +229,16 @@ fn invoke_binary(
     tag: &str,
     exp: &Expectations,
     k6rs_http_client: Option<&str>,
+    record_samples: bool,
 ) -> Result<RunArtifacts> {
     let out_json = workdir.join(format!("{tag}.out.json"));
     let summary_export = workdir.join(format!("{tag}.summary.json"));
 
     let mut cmd = Command::new(bin);
-    cmd.arg("run")
-        .arg("--out")
-        .arg(format!("json={}", out_json.display()))
-        .arg("--summary-export")
-        .arg(&summary_export);
+    cmd.arg("run").arg("--summary-export").arg(&summary_export);
+    if record_samples {
+        cmd.arg("--out").arg(format!("json={}", out_json.display()));
+    }
 
     // Forward [run] overrides. Both upstream k6 and k6-rs accept -u/-i/-d with
     // matching semantics; CLI flags supersede the script's `options` block.
@@ -248,12 +269,14 @@ fn invoke_binary(
         }
     }
 
+    let start = std::time::Instant::now();
     let status = cmd.status().with_context(|| format!("spawning {bin}"))?;
 
     Ok(RunArtifacts {
         out_json_path: out_json,
         summary_export_path: summary_export,
         exit_code: status.code().unwrap_or(-1),
+        wall: start.elapsed(),
     })
 }
 

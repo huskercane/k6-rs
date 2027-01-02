@@ -53,16 +53,30 @@ fn bucket_start(bucket: i32) -> f64 {
 impl Histogram {
     pub fn record(&mut self, value: f64) {
         let bucket = bucket(value);
-        let id = bucket.div_euclid(CHUNK);
+        self.chunk(bucket.div_euclid(CHUNK))[bucket.rem_euclid(CHUNK) as usize] += 1;
+        self.count += 1;
+        self.min = self.min.min(value);
+        self.max = self.max.max(value);
+    }
+
+    /// Add the samples of another histogram, as if they had been recorded here.
+    pub fn merge(&mut self, other: &Self) {
+        for (id, counts) in other.ids.iter().zip(&other.chunks) {
+            let chunk = self.chunk(*id);
+            chunk.iter_mut().zip(counts).for_each(|(a, b)| *a += b);
+        }
+        self.count += other.count;
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+    }
+
+    fn chunk(&mut self, id: i32) -> &mut [u64; CHUNK as usize] {
         let at = self.ids.partition_point(|other| *other < id);
         if self.ids.get(at) != Some(&id) {
             self.ids.insert(at, id);
             self.chunks.insert(at, [0; CHUNK as usize]);
         }
-        self.chunks[at][bucket.rem_euclid(CHUNK) as usize] += 1;
-        self.count += 1;
-        self.min = self.min.min(value);
-        self.max = self.max.max(value);
+        &mut self.chunks[at]
     }
 
     pub fn count(&self) -> u64 {
@@ -164,6 +178,21 @@ mod tests {
                     samples.len()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn merging_equals_recording_everything_in_one() {
+        let samples: Vec<f64> = (-500..5000).map(|i| f64::from(i) * 0.37).collect();
+        let mut merged = Histogram::default();
+        for part in samples.chunks(700) {
+            merged.merge(&histogram(part));
+            merged.merge(&Histogram::default());
+        }
+        let whole = histogram(&samples);
+        assert_eq!(merged.count(), whole.count());
+        for p in PERCENTILES {
+            assert_eq!(merged.percentile(p), whole.percentile(p), "p({p})");
         }
     }
 

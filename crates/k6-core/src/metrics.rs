@@ -68,6 +68,10 @@ const OVERFLOW_TAG: (&str, &str) = ("k6rs_overflow", "true");
 /// the limit, samples with a new tag set are aggregated per metric in a series
 /// tagged `k6rs_overflow:true`.
 ///
+/// Each thread records into one of several shards, and readers add them up, because a
+/// single lock per metric type became a bottleneck with a few loop threads. Gauges
+/// are not sharded: they hold the latest value, and few samples go there.
+///
 /// `group_tree` is the first-class home of per-group and per-check identity
 /// (CG-2). It's a tree rooted at `""` (the empty-path root group). Each node
 /// holds its child group nodes, its directly-attached check records, and a
@@ -79,10 +83,10 @@ pub struct MetricsRegistry {
     metric_contains: Mutex<HashMap<String, String>>,
     /// The type of every metric, with or without samples.
     kinds: Mutex<HashMap<String, MetricKind>>,
-    counters: Mutex<Families<CounterMetric>>,
+    /// Only one if the registry keeps series for full tag sets, as their limit counts
+    /// distinct tag sets.
+    shards: Box<[Shard]>,
     gauges: Mutex<Families<GaugeMetric>>,
-    rates: Mutex<Families<RateMetric>>,
-    trends: Mutex<Families<TrendMetric>>,
     group_tree: Mutex<GroupNode>,
     selectors: Vec<MetricSelector>,
     tagged_series_limit: usize,
@@ -101,7 +105,25 @@ impl Default for MetricsRegistry {
 
 type Families<M> = HashMap<String, Family<M>>;
 
+/// Aligned so that threads do not share cache lines through neighbouring shards.
+#[derive(Default)]
+#[repr(align(128))]
+struct Shard {
+    counters: Mutex<Families<CounterMetric>>,
+    rates: Mutex<Families<RateMetric>>,
+    trends: Mutex<Families<TrendMetric>>,
+}
+
+/// Numbers the threads that record samples, so that consecutively started loop
+/// threads use different shards.
+fn thread_number() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local!(static NUMBER: usize = NEXT.fetch_add(1, Ordering::Relaxed));
+    NUMBER.with(|number| *number)
+}
+
 /// All series of one metric.
+#[derive(Clone)]
 struct Family<M> {
     total: M,
     selected: Vec<SelectedSeries<M>>,
@@ -111,10 +133,30 @@ struct Family<M> {
     overflow: Option<M>,
 }
 
+#[derive(Clone)]
 struct SelectedSeries<M> {
     selector: MetricSelector,
     /// `None` until a sample matches, so that reports omit the series.
     aggregate: Option<M>,
+}
+
+impl<M: Merge> Family<M> {
+    /// Both must come from the same registry, so that they have the same selectors.
+    fn merge(&mut self, other: &Self) {
+        self.total.merge(&other.total);
+        for (mine, theirs) in self.selected.iter_mut().zip(&other.selected) {
+            if let Some(theirs) = &theirs.aggregate {
+                mine.aggregate.get_or_insert_with(M::new).merge(theirs);
+            }
+        }
+        for (tags, theirs) in &other.tagged {
+            let mine = self.tagged.entry(tags.clone());
+            mine.or_insert_with(M::new).merge(theirs);
+        }
+        if let Some(theirs) = &other.overflow {
+            self.overflow.get_or_insert_with(M::new).merge(theirs);
+        }
+    }
 }
 
 impl<M: Aggregate> Family<M> {
@@ -147,6 +189,12 @@ trait Aggregate {
     type Sample: Copy;
     fn new() -> Self;
     fn record(&mut self, sample: Self::Sample);
+}
+
+/// An aggregate that does not depend on the order of its samples, so that shards can
+/// record it. A gauge does.
+trait Merge: Aggregate + Clone {
+    fn merge(&mut self, other: &Self);
 }
 
 /// What samples of one measurement have in common.
@@ -316,7 +364,7 @@ fn group_path_segments(group_path: &str) -> Vec<&str> {
 }
 
 /// A monotonically increasing counter (e.g., http_reqs, iterations, data_sent).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct CounterMetric {
     value: f64,
 }
@@ -330,6 +378,12 @@ impl Aggregate for CounterMetric {
 
     fn record(&mut self, value: f64) {
         self.value += value;
+    }
+}
+
+impl Merge for CounterMetric {
+    fn merge(&mut self, other: &Self) {
+        self.value += other.value;
     }
 }
 
@@ -370,7 +424,7 @@ impl Aggregate for GaugeMetric {
 }
 
 /// A rate metric — tracks percentage of non-zero values (e.g., http_req_failed, checks).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct RateMetric {
     passes: u64,
     total: u64,
@@ -389,6 +443,13 @@ impl Aggregate for RateMetric {
     fn record(&mut self, passed: bool) {
         self.total += 1;
         self.passes += passed as u64;
+    }
+}
+
+impl Merge for RateMetric {
+    fn merge(&mut self, other: &Self) {
+        self.total += other.total;
+        self.passes += other.passes;
     }
 }
 
@@ -498,6 +559,13 @@ impl Aggregate for TrendMetric {
     }
 }
 
+impl Merge for TrendMetric {
+    fn merge(&mut self, other: &Self) {
+        self.histogram.merge(&other.histogram);
+        self.sum += other.sum;
+    }
+}
+
 impl TrendMetric {
     fn stats(&self) -> TrendStats {
         let histogram = &self.histogram;
@@ -598,6 +666,10 @@ impl MetricsRegistry {
                 parsed.push(selector);
             }
         }
+        let shards = match tagged_series_limit {
+            0 => std::thread::available_parallelism().map_or(1, usize::from),
+            _ => 1,
+        };
         Self {
             metric_contains: Mutex::default(),
             kinds: Mutex::new(
@@ -606,10 +678,8 @@ impl MetricsRegistry {
                     .flat_map(|(kind, names)| names.iter().map(|name| (name.to_string(), *kind)))
                     .collect(),
             ),
-            counters: Mutex::default(),
+            shards: (0..shards).map(|_| Shard::default()).collect(),
             gauges: Mutex::default(),
-            rates: Mutex::default(),
-            trends: Mutex::default(),
             group_tree: Mutex::default(),
             selectors: parsed,
             tagged_series_limit,
@@ -665,6 +735,27 @@ impl MetricsRegistry {
             context.series = Some(context.tag_map());
         }
         context
+    }
+
+    /// Where the current thread records.
+    fn shard(&self) -> &Shard {
+        &self.shards[thread_number() % self.shards.len()]
+    }
+
+    /// The samples of all shards.
+    fn merged<M: Merge>(&self, families: fn(&Shard) -> &Mutex<Families<M>>) -> Families<M> {
+        let mut merged = Families::<M>::new();
+        for shard in &self.shards {
+            for (name, family) in families(shard).lock().unwrap().iter() {
+                match merged.get_mut(name) {
+                    Some(total) => total.merge(family),
+                    None => {
+                        merged.insert(name.clone(), family.clone());
+                    }
+                }
+            }
+        }
+        merged
     }
 
     fn record<M: Aggregate>(
@@ -739,13 +830,13 @@ impl MetricsRegistry {
     }
 
     fn record_counter(&self, name: &str, value: f64, context: &Context) {
-        self.record(&self.counters, name, value, context);
+        self.record(&self.shard().counters, name, value, context);
         self.emit_to_sinks(MetricKind::Counter, name, value, context);
     }
 
     /// The count of a metric, or of a submetric declared at construction.
     pub fn counter_get(&self, name: &str) -> f64 {
-        find_series(&self.counters.lock().unwrap(), name).map_or(0.0, |c| c.value)
+        find_series(&self.merged(|shard| &shard.counters), name).map_or(0.0, |c| c.value)
     }
 
     // --- Gauge operations ---
@@ -789,14 +880,14 @@ impl MetricsRegistry {
     }
 
     fn record_rate_value(&self, name: &str, value: f64, context: &Context) {
-        self.record(&self.rates, name, value != 0.0, context);
+        self.record(&self.shard().rates, name, value != 0.0, context);
         self.emit_to_sinks(MetricKind::Rate, name, value, context);
     }
 
     /// (rate, passes, total) of a metric, or of a submetric declared at
     /// construction.
     pub fn rate_get(&self, name: &str) -> (f64, u64, u64) {
-        find_series(&self.rates.lock().unwrap(), name)
+        find_series(&self.merged(|shard| &shard.rates), name)
             .map_or((0.0, 0, 0), |r| (r.rate(), r.passes, r.total))
     }
 
@@ -811,14 +902,14 @@ impl MetricsRegistry {
     }
 
     fn record_trend(&self, name: &str, value_ms: f64, context: &Context) {
-        self.record(&self.trends, name, value_ms, context);
+        self.record(&self.shard().trends, name, value_ms, context);
         self.emit_to_sinks(MetricKind::Trend, name, value_ms, context);
     }
 
     /// The statistics of a metric, or of a submetric declared at construction.
     /// `None` if it has no samples.
     pub fn trend_stats(&self, name: &str) -> Option<TrendStats> {
-        find_series(&self.trends.lock().unwrap(), name).map(TrendMetric::stats)
+        find_series(&self.merged(|shard| &shard.trends), name).map(TrendMetric::stats)
     }
 
     // --- Group tree (CG-2) ---
@@ -897,7 +988,7 @@ impl MetricsRegistry {
     /// Metric totals and declared submetrics, for thresholds and summaries.
     pub fn snapshot(&self, duration_secs: f64) -> MetricsSnapshot {
         let mut snapshot = MetricsSnapshot::default();
-        for (name, family) in self.counters.lock().unwrap().iter() {
+        for (name, family) in &self.merged(|shard| &shard.counters) {
             for (name, c) in family.reported(name) {
                 let rate = c.per_second(duration_secs);
                 snapshot.counters.push((name, c.value, rate));
@@ -908,12 +999,12 @@ impl MetricsRegistry {
                 snapshot.gauges.push((name, g.value, g.min, g.max));
             }
         }
-        for (name, family) in self.rates.lock().unwrap().iter() {
+        for (name, family) in &self.merged(|shard| &shard.rates) {
             for (name, r) in family.reported(name) {
                 snapshot.rates.push((name, r.rate(), r.passes, r.total));
             }
         }
-        for (name, family) in self.trends.lock().unwrap().iter() {
+        for (name, family) in &self.merged(|shard| &shard.trends) {
             for (name, t) in family.reported(name) {
                 snapshot
                     .trend_histograms
@@ -942,7 +1033,7 @@ impl MetricsRegistry {
     pub fn snapshot_with_tagged_series(&self, duration_secs: f64) -> MetricsSnapshot {
         let mut snapshot = self.snapshot(duration_secs);
         let tagged = &mut snapshot.tagged;
-        for (name, family) in self.counters.lock().unwrap().iter() {
+        for (name, family) in &self.merged(|shard| &shard.counters) {
             for (id, c) in family.tagged(name) {
                 let rate = c.per_second(duration_secs);
                 tagged.counters.push((id, c.value, rate));
@@ -953,12 +1044,12 @@ impl MetricsRegistry {
                 tagged.gauges.push((id, g.value, g.min, g.max));
             }
         }
-        for (name, family) in self.rates.lock().unwrap().iter() {
+        for (name, family) in &self.merged(|shard| &shard.rates) {
             for (id, r) in family.tagged(name) {
                 tagged.rates.push((id, r.rate(), r.passes, r.total));
             }
         }
-        for (name, family) in self.trends.lock().unwrap().iter() {
+        for (name, family) in &self.merged(|shard| &shard.trends) {
             for (id, t) in family.tagged(name) {
                 tagged.trends.push((id, t.stats()));
             }
@@ -1297,6 +1388,45 @@ mod tests {
             reg.gauge_set("g", value);
         }
         assert_eq!(reg.snapshot(1.0).gauges, [("g".into(), 3.0, -5.0, 3.0)]);
+    }
+
+    #[test]
+    fn samples_of_all_threads_add_up() {
+        const THREADS: usize = 40;
+        const SELECTED: &str = "http_req_duration{status:200}";
+        let metrics = BuiltinMetrics::with_series([SELECTED], 0);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let metrics = &metrics;
+                scope.spawn(move || {
+                    let status = if thread % 4 == 0 { "500" } else { "200" };
+                    for ms in 1..=100 {
+                        let timings = crate::traits::Timings {
+                            duration: f64::from(ms),
+                            ..Default::default()
+                        };
+                        let tags = tags(&[("status", status)]);
+                        metrics.record_http_request_tagged(&timings, status == "500", &tags);
+                    }
+                });
+            }
+        });
+
+        let registry = &metrics.registry;
+        assert_eq!(registry.counter_get("http_reqs"), 4000.0);
+        assert_eq!(registry.rate_get("http_req_failed"), (0.25, 1000, 4000));
+        let snapshot = registry.snapshot(2.0);
+        let reqs = snapshot.counters.iter().find(|c| c.0 == "http_reqs");
+        assert_eq!(reqs.unwrap().2, 2000.0);
+        for (name, count) in [("http_req_duration", 4000), (SELECTED, 3000)] {
+            let matching: Vec<_> = snapshot.trends.iter().filter(|t| t.0 == name).collect();
+            let [(_, stats)] = matching[..] else {
+                panic!("{name}: {matching:?}");
+            };
+            assert_eq!((stats.count, stats.min, stats.max), (count, 1.0, 100.0));
+            assert_eq!((stats.avg, stats.med), (50.5, 50.5));
+            assert_eq!(snapshot.trend_histograms[name].count(), count);
+        }
     }
 
     #[test]

@@ -1322,6 +1322,7 @@ dependencies = [
  "dotenvy",
  "k6-core",
  "k6-js",
+ "rlimit",
  "serde_json",
  "tempfile",
  "time",
@@ -1870,6 +1871,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4dd4211456b4172d7e44261920c25acf07367c4f04bb5f5d54fc21b090d9b159"
 dependencies = [
  "digest 0.11.3",
+]
+
+[[package]]
+name = "rlimit"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89be6f31978e7fb890f29af88b6040c1524cb9b254d20724190c2bb4d438d550"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

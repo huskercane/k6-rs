@@ -192,7 +192,11 @@ pub fn register(
     }
 
     // Register the JS shim
-    ctx.eval::<(), _>(include_str!("ws_shim.js"))?;
+    crate::builtin::LazyApi {
+        globals: &["ws"],
+        scripts: &[("k6/ws", include_str!("ws_shim.js"))],
+    }
+    .register(ctx)?;
 
     Ok(())
 }
@@ -638,7 +642,11 @@ pub(crate) fn register_yielding_ws(
         )?;
     }
 
-    ctx.eval::<(), _>(include_str!("ws_shim.js"))?;
+    crate::builtin::LazyApi {
+        globals: &["ws"],
+        scripts: &[("k6/ws", include_str!("ws_shim.js"))],
+    }
+    .register(ctx)?;
     Ok(())
 }
 

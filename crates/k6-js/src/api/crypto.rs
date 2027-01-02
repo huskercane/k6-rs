@@ -81,9 +81,20 @@ pub fn register(ctx: &Ctx<'_>) -> Result<()> {
     )?;
 
     // JS API wrappers matching k6/crypto
-    ctx.eval::<(), _>(
-        r#"
-        var crypto = {
+    crate::builtin::LazyApi {
+        globals: &["crypto"],
+        scripts: &[CRYPTO_SCRIPT],
+    }
+    .register(ctx)?;
+
+    Ok(())
+}
+
+/// Name and source text. webcrypto extends the object that this defines.
+pub(crate) const CRYPTO_SCRIPT: (&str, &str) = (
+    "k6/crypto",
+    r#"
+        globalThis.crypto = {
             md4: function(input, outputEncoding) {
                 return __crypto_hash("md4", String(input));
             },
@@ -149,12 +160,8 @@ pub fn register(ctx: &Ctx<'_>) -> Result<()> {
                 };
             }
         };
-        globalThis.crypto = crypto;
     "#,
-    )?;
-
-    Ok(())
-}
+);
 
 #[cfg(test)]
 mod tests {

@@ -67,7 +67,9 @@ pub fn register(ctx: &Ctx<'_>, block: impl Into<HostBlock>) -> Result<()> {
     // JS-level timer implementation — fully synchronous
     // In k6, VUs run in a blocking context (spawn_blocking), so
     // setTimeout/setInterval blocking the thread is correct behavior.
-    ctx.eval::<(), _>(
+    crate::builtin::eval::<()>(
+        ctx,
+        "k6/timers",
         r#"
         (function() {
             var _nextTimerId = 1;

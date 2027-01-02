@@ -1,5 +1,6 @@
 mod analysis;
 mod env;
+mod open_files;
 
 use std::sync::Arc;
 
@@ -440,6 +441,9 @@ async fn run_test(
         analysis::script_lint::lint_script(&script, max_vus, test_config.discard_response_bodies);
     if !lint_warnings.is_empty() {
         eprint!("{}", analysis::script_lint::format_warnings(&lint_warnings));
+    }
+    if let Some(warning) = open_files::prepare(max_vus) {
+        eprintln!("{warning}");
     }
 
     for plugin in &mut output_plugins {

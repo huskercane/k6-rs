@@ -2,7 +2,10 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::Result;
-use rquickjs::{Array, Atom, Ctx, Function, IntoJs, JsLifetime, Object, Value};
+use rquickjs::class::{JsClass, Readable, Trace, Tracer};
+use rquickjs::function::{Constructor, This};
+use rquickjs::object::{AsProperty, Property, PropertyFlags};
+use rquickjs::{Array, Atom, Class, Ctx, Function, IntoJs, JsLifetime, Object, Value, qjs};
 
 use k6_core::backpressure::Backpressure;
 use k6_core::metrics::BuiltinMetrics;
@@ -47,18 +50,10 @@ pub(crate) struct JsHttpResponse {
     error_code: u32,
 }
 
-/// Per-context cache of the fixed property-name atoms used to build every HTTP
-/// response object. QuickJS interns each string key into an atom on `set`; done
-/// naively that is a hash-table probe (`__JS_FindAtom`/`JS_NewAtomLen`) per key
-/// per request — ~5% of CPU on the http hot path in profiling. Interning the 14
-/// fixed keys ONCE per context and reusing the atoms turns each key write into a
-/// cheap refcount bump (`Atom::clone` = `JS_DupAtom`) instead.
-///
-/// Stored in the context userdata, mirroring rquickjs's own
-/// `IteratorPrototypeCache` pattern. The atoms live as long as the context, so
-/// the cache is built lazily on the first response and reused for the rest of
-/// the test.
-struct HttpResponseAtoms<'js> {
+/// What the response objects of one context share, so that a response allocates only
+/// what is its own. Interned property names also avoid a hash lookup per property.
+/// Stored in the context userdata by [`register_http_object`].
+struct ResponseParts<'js> {
     status: Atom<'js>,
     body: Atom<'js>,
     headers: Atom<'js>,
@@ -66,6 +61,9 @@ struct HttpResponseAtoms<'js> {
     timings: Atom<'js>,
     error: Atom<'js>,
     error_code: Atom<'js>,
+    json: Atom<'js>,
+    html: Atom<'js>,
+    cookies: Atom<'js>,
     t_blocked: Atom<'js>,
     t_connecting: Atom<'js>,
     t_tls_handshaking: Atom<'js>,
@@ -73,73 +71,197 @@ struct HttpResponseAtoms<'js> {
     t_waiting: Atom<'js>,
     t_receiving: Atom<'js>,
     t_duration: Atom<'js>,
+    /// `Object.prototype`: a response is a plain object to scripts.
+    prototype: Object<'js>,
+    lazy_headers: LazyProperty<'js>,
+    lazy_timings: LazyProperty<'js>,
+    json_method: Function<'js>,
+    html_method: Function<'js>,
+    no_cookies: Object<'js>,
 }
 
-// SAFETY: the only lifetime `HttpResponseAtoms` carries is the QuickJS `'js`
-// context lifetime (every field is an `Atom<'js>`), so re-parameterising it to a
-// different context lifetime is sound — exactly the guarantee `JsLifetime`
-// encodes. Mirrors `IteratorPrototypeCache`'s impl in rquickjs itself.
-unsafe impl<'js> JsLifetime<'js> for HttpResponseAtoms<'js> {
-    type Changed<'to> = HttpResponseAtoms<'to>;
+// SAFETY: the only lifetime `ResponseParts` carries is the QuickJS `'js` context
+// lifetime, so re-parameterising it to a different context lifetime is sound, which
+// is exactly the guarantee `JsLifetime` encodes. Mirrors `IteratorPrototypeCache`'s
+// impl in rquickjs itself.
+unsafe impl<'js> JsLifetime<'js> for ResponseParts<'js> {
+    type Changed<'to> = ResponseParts<'to>;
 }
 
-impl<'js> HttpResponseAtoms<'js> {
-    fn new(ctx: &Ctx<'js>) -> rquickjs::Result<Self> {
+impl<'js> ResponseParts<'js> {
+    fn new(
+        ctx: &Ctx<'js>,
+        json_method: Function<'js>,
+        html_method: Function<'js>,
+        no_cookies: Object<'js>,
+    ) -> rquickjs::Result<Self> {
+        let atom = |name: &str| Atom::from_str(ctx.clone(), name);
         Ok(Self {
-            status: Atom::from_str(ctx.clone(), "status")?,
-            body: Atom::from_str(ctx.clone(), "body")?,
-            headers: Atom::from_str(ctx.clone(), "headers")?,
-            url: Atom::from_str(ctx.clone(), "url")?,
-            timings: Atom::from_str(ctx.clone(), "timings")?,
-            error: Atom::from_str(ctx.clone(), "error")?,
-            error_code: Atom::from_str(ctx.clone(), "error_code")?,
-            t_blocked: Atom::from_str(ctx.clone(), "blocked")?,
-            t_connecting: Atom::from_str(ctx.clone(), "connecting")?,
-            t_tls_handshaking: Atom::from_str(ctx.clone(), "tls_handshaking")?,
-            t_sending: Atom::from_str(ctx.clone(), "sending")?,
-            t_waiting: Atom::from_str(ctx.clone(), "waiting")?,
-            t_receiving: Atom::from_str(ctx.clone(), "receiving")?,
-            t_duration: Atom::from_str(ctx.clone(), "duration")?,
+            status: atom("status")?,
+            body: atom("body")?,
+            headers: atom("headers")?,
+            url: atom("url")?,
+            timings: atom("timings")?,
+            error: atom("error")?,
+            error_code: atom("error_code")?,
+            json: atom("json")?,
+            html: atom("html")?,
+            cookies: atom("cookies")?,
+            t_blocked: atom("blocked")?,
+            t_connecting: atom("connecting")?,
+            t_tls_handshaking: atom("tls_handshaking")?,
+            t_sending: atom("sending")?,
+            t_waiting: atom("waiting")?,
+            t_receiving: atom("receiving")?,
+            t_duration: atom("duration")?,
+            prototype: Object::new(ctx.clone())?
+                .get_prototype()
+                .expect("plain objects have a prototype"),
+            lazy_headers: LazyProperty::new(ctx, "headers", |ctx, _, unread| {
+                build_headers_obj(ctx, &unread.headers)
+            })?,
+            lazy_timings: LazyProperty::new(ctx, "timings", |ctx, parts, unread| {
+                build_timings_obj(ctx, parts, &unread.timings)
+            })?,
+            json_method,
+            html_method,
+            no_cookies,
         })
     }
 }
 
-/// Ensure the per-context response-atom cache exists, then run `f` with a borrow
-/// of it. The cache is built once per context; `store_userdata` can't run while
-/// a `userdata` guard is live, so we build-then-store before taking the guard.
-fn with_response_atoms<'js, R>(
-    ctx: &Ctx<'js>,
-    f: impl FnOnce(&HttpResponseAtoms<'js>) -> rquickjs::Result<R>,
-) -> rquickjs::Result<R> {
-    if ctx.userdata::<HttpResponseAtoms>().is_none() {
-        let atoms = HttpResponseAtoms::new(ctx)?;
-        // A QuickJS context is single-threaded, so no other path can have raced
-        // us to store it between the check and here; ignore the returned slot.
-        let _ = ctx.store_userdata(atoms);
+/// The parts of a response that become JS objects when the script first reads them.
+/// Most scripts never do, and building them costs more than all the other properties.
+struct UnreadParts {
+    headers: Vec<(String, String)>,
+    timings: Timings,
+}
+
+// SAFETY: `UnreadParts` holds no JS values, so it has no lifetime to change.
+unsafe impl<'js> JsLifetime<'js> for UnreadParts {
+    type Changed<'to> = UnreadParts;
+}
+
+impl<'js> Trace<'js> for UnreadParts {
+    fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
+}
+
+impl<'js> JsClass<'js> for UnreadParts {
+    const NAME: &'static str = "Object";
+    type Mutable = Readable;
+
+    fn constructor(_ctx: &Ctx<'js>) -> rquickjs::Result<Option<Constructor<'js>>> {
+        Ok(None)
     }
-    let guard = ctx
-        .userdata::<HttpResponseAtoms>()
-        .expect("response atoms just stored");
-    f(&guard)
+}
+
+/// An own, enumerable property that builds its value when first read and then becomes
+/// a plain data property. So `Object.keys`, spreading and `JSON.stringify` see it, and
+/// later reads return the same object.
+#[derive(Clone)]
+struct LazyProperty<'js> {
+    getter: Function<'js>,
+    setter: Function<'js>,
+}
+
+impl<'js> LazyProperty<'js> {
+    fn new(
+        ctx: &Ctx<'js>,
+        name: &'static str,
+        build: for<'a> fn(
+            &Ctx<'a>,
+            &ResponseParts<'a>,
+            &UnreadParts,
+        ) -> rquickjs::Result<Object<'a>>,
+    ) -> rquickjs::Result<Self> {
+        let getter = move |ctx: Ctx<'js>, this: This<Object<'js>>| {
+            // `this` is not the response itself if the script derived an object from it.
+            let mut owner = Some(this.0);
+            while let Some(object) = owner {
+                let Some(unread) = object.as_class::<UnreadParts>() else {
+                    owner = object.get_prototype();
+                    continue;
+                };
+                let parts = response_parts(&ctx);
+                let value = build(&ctx, &parts, &unread.borrow())?.into_value();
+                if define_data_property(&object, name, value.clone()).is_err() {
+                    // The script froze the response, so it stays lazy.
+                    ctx.catch();
+                }
+                return Ok(value);
+            }
+            Ok::<_, rquickjs::Error>(Value::new_undefined(ctx))
+        };
+        let setter = move |this: This<Object<'js>>, value: Value<'js>| {
+            define_data_property(&this.0, name, value)
+        };
+        Ok(Self {
+            getter: Function::new(ctx.clone(), getter)?,
+            setter: Function::new(ctx.clone(), setter)?,
+        })
+    }
+}
+
+/// Unlike [`rquickjs::object::Accessor`], this creates no functions per object.
+impl<'js> AsProperty<'js, ()> for LazyProperty<'js> {
+    fn config(
+        self,
+        ctx: &Ctx<'js>,
+    ) -> rquickjs::Result<(PropertyFlags, Value<'js>, Value<'js>, Value<'js>)> {
+        let flags = qjs::JS_PROP_HAS_GET
+            | qjs::JS_PROP_HAS_SET
+            | qjs::JS_PROP_HAS_ENUMERABLE
+            | qjs::JS_PROP_ENUMERABLE
+            | qjs::JS_PROP_HAS_CONFIGURABLE
+            | qjs::JS_PROP_CONFIGURABLE;
+        Ok((
+            flags as PropertyFlags,
+            Value::new_undefined(ctx.clone()),
+            self.getter.into_value(),
+            self.setter.into_value(),
+        ))
+    }
+}
+
+fn define_data_property<'js>(
+    object: &Object<'js>,
+    name: &str,
+    value: Value<'js>,
+) -> rquickjs::Result<()> {
+    let property = Property::from(value).writable().enumerable().configurable();
+    object.prop(name, property)
+}
+
+fn response_parts<'a, 'js>(
+    ctx: &'a Ctx<'js>,
+) -> rquickjs::runtime::UserDataGuard<'a, ResponseParts<'js>> {
+    ctx.userdata()
+        .expect("register_http_object stores the response parts")
 }
 
 impl<'js> IntoJs<'js> for JsHttpResponse {
     fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-        let obj = Object::new(ctx.clone())?;
+        let parts = response_parts(ctx);
+        let sets_cookies = self.headers.iter().any(|(name, _)| name == "set-cookie");
+        let unread = UnreadParts {
+            headers: self.headers,
+            timings: self.timings,
+        };
+        let obj = Class::instance_proto(unread, parts.prototype.clone())?.into_inner();
 
-        with_response_atoms(ctx, |a| {
-            // `Atom::clone` is a refcount bump (`JS_DupAtom`); `set` consumes and
-            // frees that reference, leaving the cached atom's own ref intact.
-            obj.set(a.status.clone(), self.status)?;
-            obj.set(a.body.clone(), self.body)?;
-            obj.set(a.headers.clone(), build_headers_obj(ctx, &self.headers)?)?;
-            obj.set(a.url.clone(), self.url)?;
-            obj.set(a.timings.clone(), build_timings_obj(ctx, a, &self.timings)?)?;
-            obj.set(a.error.clone(), self.error)?;
-            obj.set(a.error_code.clone(), self.error_code)?;
-            Ok(())
-        })?;
-
+        // `Atom::clone` is a refcount bump; `set` consumes that reference.
+        obj.set(parts.status.clone(), self.status)?;
+        obj.set(parts.body.clone(), self.body)?;
+        obj.prop(parts.headers.clone(), parts.lazy_headers.clone())?;
+        obj.set(parts.url.clone(), self.url)?;
+        obj.prop(parts.timings.clone(), parts.lazy_timings.clone())?;
+        obj.set(parts.error.clone(), self.error)?;
+        obj.set(parts.error_code.clone(), self.error_code)?;
+        obj.set(parts.json.clone(), parts.json_method.clone())?;
+        obj.set(parts.html.clone(), parts.html_method.clone())?;
+        if !sets_cookies {
+            obj.set(parts.cookies.clone(), parts.no_cookies.clone())?;
+        }
         Ok(obj.into_value())
     }
 }
@@ -483,7 +605,7 @@ pub(crate) fn finish_http_response(
 /// path and the yielding path — the native `__http_request` it calls differs;
 /// the jar + wrapper are identical.
 fn register_http_object(ctx: &Ctx<'_>) -> Result<()> {
-    ctx.eval::<(), _>(r##"
+    let shared: Array = ctx.eval(r##"
         // Per-VU cookie jar
         const __cookieJar = {
             _cookies: {}, // domain -> { name: { value, path, domain, expires, ... } }
@@ -508,37 +630,30 @@ fn register_http_object(ctx: &Ctx<'_>) -> Result<()> {
         };
     
         // Shared frozen empty cookie map — returned for the common no-Set-Cookie
-        // response so `__extractCookies` allocates no fresh `{}` per response.
+        // response so that it allocates no fresh `{}`.
         const __noCookies = Object.freeze({});
 
-        // Parse Set-Cookie headers from response. Allocates the result map lazily:
-        // the common response carries no Set-Cookie, so it returns the shared empty
-        // map and does zero allocation. The jar side-effect (storing a Set-Cookie)
-        // still runs eagerly whenever one IS present.
+        // Parse the Set-Cookie headers of a response and store them in the jar. One
+        // lookup is enough, as header names arrive in lowercase (see
+        // `build_headers_obj`).
         function __extractCookies(headers, url) {
-            if (!headers) return __noCookies;
-            let cookies = null;
-            for (const key in headers) {
-                if (key.toLowerCase() !== 'set-cookie') continue;
-                const val = headers[key];
-                const parts = (Array.isArray(val) ? val : [val]);
-                for (const cookie of parts) {
-                    const eqIdx = cookie.indexOf('=');
-                    if (eqIdx < 0) continue;
-                    const name = cookie.substring(0, eqIdx).trim();
-                    const rest = cookie.substring(eqIdx + 1);
-                    const semiIdx = rest.indexOf(';');
-                    const value = semiIdx >= 0 ? rest.substring(0, semiIdx) : rest;
-                    if (cookies === null) cookies = {};
-                    cookies[name] = { name: name, value: value.trim() };
-                    // Store in jar
-                    try {
-                        const match = url.match(/^https?:\/\/([^\/\:]+)/);
-                        if (match) __cookieJar.set(match[1], name, value.trim());
-                    } catch(e) {}
-                }
+            const val = headers['set-cookie'];
+            const cookies = {};
+            for (const cookie of (Array.isArray(val) ? val : [val])) {
+                const eqIdx = cookie.indexOf('=');
+                if (eqIdx < 0) continue;
+                const name = cookie.substring(0, eqIdx).trim();
+                const rest = cookie.substring(eqIdx + 1);
+                const semiIdx = rest.indexOf(';');
+                const value = semiIdx >= 0 ? rest.substring(0, semiIdx) : rest;
+                cookies[name] = { name: name, value: value.trim() };
+                // Store in jar
+                try {
+                    const match = url.match(/^https?:\/\/([^\/\:]+)/);
+                    if (match) __cookieJar.set(match[1], name, value.trim());
+                } catch(e) {}
             }
-            return cookies === null ? __noCookies : cookies;
+            return cookies;
         }
     
         // Build Cookie header from jar for a URL. Fast path: an empty jar can
@@ -547,10 +662,12 @@ fn register_http_object(ctx: &Ctx<'_>) -> Result<()> {
         // otherwise runs on EVERY request even when no cookie has ever been set
         // (the overwhelmingly common case). The regex only runs once a cookie has
         // actually landed in the jar, where correctness matters more than speed.
+        function __jarIsEmpty() {
+            for (const _d in __cookieJar._cookies) return false;
+            return true;
+        }
         function __buildCookieHeader(url) {
-            let jarEmpty = true;
-            for (const _d in __cookieJar._cookies) { jarEmpty = false; break; }
-            if (jarEmpty) return null;
+            if (__jarIsEmpty()) return null;
             const cookies = __cookieJar.cookiesForURL(url);
             const parts = [];
             for (const name in cookies) {
@@ -574,10 +691,11 @@ fn register_http_object(ctx: &Ctx<'_>) -> Result<()> {
         }
         function __resp_html() { return this.body; }
 
+        // The native side leaves `cookies` out only if there are some to parse.
         function __wrap_response(raw) {
-            raw.json = __resp_json;
-            raw.html = __resp_html;
-            raw.cookies = __extractCookies(raw.headers, raw.url || '');
+            if (raw.cookies === undefined) {
+                raw.cookies = __extractCookies(raw.headers, raw.url);
+            }
             return raw;
         }
         const __http = {
@@ -677,6 +795,11 @@ fn register_http_object(ctx: &Ctx<'_>) -> Result<()> {
                 return [method, url, bodyArg, allHeaders, timeoutMs, tagsArg, responseCallbackArg];
             },
             request: function(method, url, body, params) {
+                // A plain request has nothing to prepare.
+                if (!params && !body && __jarIsEmpty()) {
+                    return __wrap_response(__http_request(
+                        method, url, null, null, 0, null, globalThis.__http_response_callback));
+                }
                 const a = this._prep(method, url, body, params);
                 return __wrap_response(__http_request(a[0], a[1], a[2], a[3], a[4], a[5], a[6]));
             },
@@ -778,7 +901,11 @@ fn register_http_object(ctx: &Ctx<'_>) -> Result<()> {
             },
         };
         globalThis.http = __http;
+        [__resp_json, __resp_html, __noCookies];
     "##)?;
+    let parts = ResponseParts::new(ctx, shared.get(0)?, shared.get(1)?, shared.get(2)?)?;
+    ctx.store_userdata(parts)
+        .map_err(|_| anyhow::anyhow!("the response parts are in use"))?;
     Ok(())
 }
 
@@ -986,21 +1113,20 @@ fn build_headers_obj<'js>(
     Ok(obj)
 }
 
-/// Build a native JS object for HTTP timings, using the pre-interned property
-/// atoms from the per-context cache (see [`HttpResponseAtoms`]).
+/// Build a native JS object for HTTP timings.
 fn build_timings_obj<'js>(
     ctx: &Ctx<'js>,
-    atoms: &HttpResponseAtoms<'js>,
+    parts: &ResponseParts<'js>,
     timings: &Timings,
 ) -> rquickjs::Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
-    obj.set(atoms.t_blocked.clone(), timings.blocked)?;
-    obj.set(atoms.t_connecting.clone(), timings.connecting)?;
-    obj.set(atoms.t_tls_handshaking.clone(), timings.tls_handshaking)?;
-    obj.set(atoms.t_sending.clone(), timings.sending)?;
-    obj.set(atoms.t_waiting.clone(), timings.waiting)?;
-    obj.set(atoms.t_receiving.clone(), timings.receiving)?;
-    obj.set(atoms.t_duration.clone(), timings.duration)?;
+    obj.set(parts.t_blocked.clone(), timings.blocked)?;
+    obj.set(parts.t_connecting.clone(), timings.connecting)?;
+    obj.set(parts.t_tls_handshaking.clone(), timings.tls_handshaking)?;
+    obj.set(parts.t_sending.clone(), timings.sending)?;
+    obj.set(parts.t_waiting.clone(), timings.waiting)?;
+    obj.set(parts.t_receiving.clone(), timings.receiving)?;
+    obj.set(parts.t_duration.clone(), timings.duration)?;
     Ok(obj)
 }
 

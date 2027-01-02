@@ -5,7 +5,7 @@ use rquickjs::Ctx;
 ///
 /// Provides: `csv.parse(csvString, options?)` — parses CSV string into array of objects
 pub fn register(ctx: &Ctx<'_>) -> Result<()> {
-    ctx.eval::<(), _>(include_str!("csv_shim.js"))?;
+    crate::builtin::eval::<()>(ctx, "k6/csv", include_str!("csv_shim.js"))?;
     Ok(())
 }
 

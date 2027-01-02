@@ -605,7 +605,10 @@ pub(crate) fn finish_http_response(
 /// path and the yielding path — the native `__http_request` it calls differs;
 /// the jar + wrapper are identical.
 fn register_http_object(ctx: &Ctx<'_>) -> Result<()> {
-    let shared: Array = ctx.eval(r##"
+    let shared: Array = crate::builtin::eval(
+        ctx,
+        "k6/http",
+        r##"
         // Per-VU cookie jar
         const __cookieJar = {
             _cookies: {}, // domain -> { name: { value, path, domain, expires, ... } }
@@ -902,7 +905,8 @@ fn register_http_object(ctx: &Ctx<'_>) -> Result<()> {
         };
         globalThis.http = __http;
         [__resp_json, __resp_html, __noCookies];
-    "##)?;
+    "##,
+    )?;
     let parts = ResponseParts::new(ctx, shared.get(0)?, shared.get(1)?, shared.get(2)?)?;
     ctx.store_userdata(parts)
         .map_err(|_| anyhow::anyhow!("the response parts are in use"))?;
@@ -1003,7 +1007,9 @@ pub(crate) fn register_yielding_http(
     // Override the stub asyncRequest with the concurrent one. It reuses
     // __http._prep (cookie jar both directions) and __wrap_response (parity:
     // res.json()/.cookies).
-    ctx.eval::<(), _>(
+    crate::builtin::eval::<()>(
+        ctx,
+        "k6/http",
         r#"
         globalThis.http.asyncRequest = function (method, url, body, params) {
             var a = globalThis.http._prep(method, url, body || null, params);

@@ -18,7 +18,9 @@ pub fn register(ctx: &Ctx<'_>, sink: ConsoleSink) -> Result<()> {
     )?;
     ctx.globals()
         .set("__console_message_limit", MAX_MESSAGE_BYTES + 1)?;
-    ctx.eval::<(), _>(
+    crate::builtin::eval::<()>(
+        ctx,
+        "k6/console",
         r#"
         globalThis.console = (() => {
             const emit = __console_emit;

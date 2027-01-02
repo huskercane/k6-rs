@@ -12,6 +12,7 @@ pub(crate) mod exchange;
 pub mod host_block;
 pub mod http_client;
 pub mod hyper_client;
+mod builtin;
 mod init_guard;
 pub mod runtime;
 pub mod vu;

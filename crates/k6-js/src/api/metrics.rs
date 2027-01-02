@@ -91,7 +91,7 @@ pub fn register(ctx: &Ctx<'_>, registry: Arc<MetricsRegistry>) -> Result<()> {
         )?;
     }
 
-    ctx.eval::<(), _>(include_str!("metrics_shim.js"))?;
+    crate::builtin::eval::<()>(ctx, "k6/metrics", include_str!("metrics_shim.js"))?;
 
     Ok(())
 }

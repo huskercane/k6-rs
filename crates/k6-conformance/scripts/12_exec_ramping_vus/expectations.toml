@@ -1,5 +1,11 @@
 [run]
+# gracefulRampDown is 0s: each of the 5 VUs may be stopped during a request.
+interrupted_requests = 5
 expected_exit_code = 0
+
+# What the server must see on each side.
+[requests]
+"GET /get" = { min = 138, max = 155 }
 
 [tolerances]
 # Ramp-shaped VU count → iteration total is the integral of a staged VU curve,
@@ -14,15 +20,9 @@ default_trend = "ignore"
 
 [tolerances.overrides]
 # iterations/http_reqs carry the ramp signal at the tight 0.05 band. data_sent
-# additionally inherits the documented ~5-6 B/request wire-byte accounting
-# offset (see 01_http_get) which compounds with the 2% count spread, so it
-# gets the same 0.10 band the other scripts give it — not a loosening of the
-# ramp check.
+# also has a fixed offset of 5 of 74 bytes per request (see 01_http_get), so its band is
+# the count band plus 7%.
 "http_reqs" = { count = "relative:0.05", rate = "ignore" }
 "iterations" = { count = "relative:0.05", rate = "ignore" }
-"data_sent" = { count = "relative:0.10", rate = "ignore" }
-"data_received" = { count = "relative:0.10", rate = "ignore" }
-
-[known_drift]
-"vus" = "upstream --summary-export does not emit gauges; k6-rs does (engine schema asymmetry)"
-"vus_max" = "same as vus"
+"data_sent" = { count = "relative:0.12", rate = "ignore" }
+"data_received" = { count = "relative:0.12", rate = "ignore" }

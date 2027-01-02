@@ -1,6 +1,10 @@
 [run]
 expected_exit_code = 0
 
+# What the server must see on each side.
+[requests]
+"GET /get" = 10
+
 [tolerances]
 default_counter = "exact"
 # Trend (timing) parity is NOT a meaningful signal for this local smoke script.
@@ -46,8 +50,6 @@ default_trend = "ignore"
 "data_sent" = { count = "relative:0.10", rate = "ignore" }
 "data_received" = { count = "relative:0.10", rate = "ignore" }
 
-# Known asymmetries — acknowledged architectural gaps, NOT engine bugs.
-# Bugs should be tracked separately and fixed, not buried here.
-[known_drift]
-"vus" = "upstream --summary-export does not emit gauges; k6-rs does (engine schema asymmetry)"
+[optional]
+"vus" = "k6 samples it once per second, and this run may be shorter"
 "vus_max" = "same as vus"

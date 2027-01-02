@@ -2,8 +2,10 @@
 //!
 //! `--summary-export` emits a JSON object: `{root_group, metrics}`. CRUCIAL:
 //! it has **no `type` field per metric** — the kind is inferred from which
-//! `values` keys are present. Upstream trends do NOT include `count`; gauges
-//! (vus, vus_max) are NOT emitted in summary-export at all (terminal-only).
+//! `values` keys are present. Upstream trends do NOT include `count`. `vus` and
+//! `vus_max` are sampled once per second, so runs shorter than that have neither.
+//!
+//! `thresholds: {"expr": bool}` says whether the threshold FAILED.
 //!
 //! Inference rules (from observing real k6 v2.0 output):
 //!   - has `passes` AND `fails` → Rate
@@ -11,9 +13,6 @@
 //!   - has `avg` AND `p(90)` → Trend (no count)
 //!   - has `value` AND `min` AND `max` AND no `avg` → Gauge
 //!
-//! Spike scope: counters + trends only. The `--out json` event stream is wired
-//! in later when sink parity work begins (week 5).
-
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
@@ -35,6 +34,7 @@ impl Adapter for UpstreamAdapter {
             serde_json::from_str(&raw).context("decoding upstream summary JSON")?;
 
         let mut metrics = BTreeMap::new();
+        let mut thresholds = BTreeMap::new();
         for (raw_name, entry) in parsed.metrics {
             let (name, tags) = split_selector(&raw_name);
             // Upstream embeds a `thresholds: { "expr": ok_bool }` object inside
@@ -44,10 +44,20 @@ impl Adapter for UpstreamAdapter {
                 .iter()
                 .filter_map(|(k, v)| v.as_f64().map(|n| (k.clone(), n)))
                 .collect();
+            let selector = selector_string(&name, &tags);
+            if let Some(outcomes) = entry.get("thresholds").and_then(Value::as_object) {
+                let outcomes = outcomes
+                    .iter()
+                    .map(|(expression, failed)| {
+                        let failed = failed.as_bool().context("threshold is not a bool")?;
+                        Ok((expression.clone(), !failed))
+                    })
+                    .collect::<Result<_>>()?;
+                thresholds.insert(selector.clone(), outcomes);
+            }
             let Some(kind) = infer_kind(&numeric) else {
                 continue;
             };
-            let selector = selector_string(&name, &tags);
             metrics.insert(selector, CanonicalMetric { name, tags, kind });
         }
 
@@ -61,7 +71,7 @@ impl Adapter for UpstreamAdapter {
 
         Ok(CanonicalRun {
             metrics,
-            thresholds: Vec::new(),
+            thresholds,
             summary: CanonicalSummary {
                 duration_ms: 0.0, // upstream summary-export omits duration; engine work later.
             },

@@ -428,3 +428,151 @@ fn threshold_fields_of_the_wrong_type_are_always_rejected() {
         }
     }
 }
+
+/// The exit code only says that some threshold failed. The export and handleSummary()
+/// say which one, as in the data that k6 passes to handleSummary().
+#[test]
+fn summaries_report_the_outcome_of_each_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("test.js");
+    let export = dir.path().join("summary.json");
+    std::fs::write(
+        &script,
+        "import { Counter } from 'k6/metrics';
+         const c = new Counter('orders');
+         export const options = { vus: 1, iterations: 1, thresholds: {
+             orders: ['count==3', 'count<1'], 'orders{ region: \"west\" }': ['count==1'],
+         } };
+         export default function () { c.add(1, { region: 'west' }); c.add(2); }
+         export function handleSummary(data) { return { stdout: JSON.stringify(data) }; }",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_k6-rs"))
+        .arg("run")
+        .arg("--summary-export")
+        .arg(&export)
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(FAIL));
+    for json in [std::fs::read(&export).unwrap(), output.stdout] {
+        let summary: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let metrics = &summary["metrics"];
+        assert_eq!(
+            metrics["orders"]["thresholds"],
+            serde_json::json!({ "count==3": { "ok": true }, "count<1": { "ok": false } })
+        );
+        assert_eq!(
+            metrics["orders{region:west}"]["thresholds"],
+            serde_json::json!({ "count==1": { "ok": true } })
+        );
+        assert!(metrics["iterations"].get("thresholds").is_none());
+    }
+}
+
+/// A threshold can fail because nothing was measured. The summaries must show it too.
+/// The expected data is that of k6 v2.4.0.
+#[test]
+fn summaries_include_thresholds_on_metrics_without_samples() {
+    let run = |args: &[&str], report: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("test.js");
+        let export = dir.path().join("summary.json");
+        std::fs::write(
+            &script,
+            format!(
+                "import {{ Counter, Trend, Rate, Gauge }} from 'k6/metrics';
+                 const c = new Counter('orders'); const t = new Trend('lat');
+                 const r = new Rate('ok'); const g = new Gauge('depth');
+                 export const options = {{ vus: 1, iterations: 1, thresholds: {{
+                     'orders{{ region: \"west\" }}': ['count>0'], http_reqs: ['count>0'],
+                     'lat{{a:1}}': ['p(95)<5', 'avg>5'], ok: ['rate>0.9'], depth: ['value>1'],
+                     'orders{{region:north}}': [],
+                 }} }};
+                 export default function () {{ c.add(1, {{ region: 'east' }}); }}
+                 {report}"
+            ),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_k6-rs"))
+            .arg("run")
+            .args(args)
+            .arg("--summary-export")
+            .arg(&export)
+            .arg(&script)
+            .output()
+            .unwrap();
+        (output, std::fs::read(&export).unwrap())
+    };
+    let handle_summary =
+        "export function handleSummary(data) { return { stdout: JSON.stringify(data) }; }";
+
+    let (output, export) = run(&[], handle_summary);
+    assert_eq!(output.status.code(), Some(FAIL));
+    for json in [export, output.stdout] {
+        let summary: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let metrics = &summary["metrics"];
+        for (name, kind, value, thresholds) in [
+            (
+                "orders{region:west}",
+                "counter",
+                "count",
+                serde_json::json!({ "count>0": { "ok": false } }),
+            ),
+            (
+                "http_reqs",
+                "counter",
+                "count",
+                serde_json::json!({ "count>0": { "ok": false } }),
+            ),
+            (
+                "lat{a:1}",
+                "trend",
+                "p(95)",
+                serde_json::json!({ "p(95)<5": { "ok": true }, "avg>5": { "ok": false } }),
+            ),
+            // Passes, although its rate is reported as 0.
+            (
+                "ok",
+                "rate",
+                "rate",
+                serde_json::json!({ "rate>0.9": { "ok": true } }),
+            ),
+            (
+                "depth",
+                "gauge",
+                "value",
+                serde_json::json!({ "value>1": { "ok": false } }),
+            ),
+            // No conditions, but still selected. The parent of a submetric is listed too.
+            (
+                "orders{region:north}",
+                "counter",
+                "count",
+                serde_json::Value::Null,
+            ),
+            ("lat", "trend", "max", serde_json::Value::Null),
+        ] {
+            assert_eq!(metrics[name]["type"], kind, "{name}: {metrics}");
+            assert_eq!(metrics[name]["values"][value], 0.0, "{name}: {metrics}");
+            assert_eq!(metrics[name]["thresholds"], thresholds, "{name}");
+        }
+        assert_eq!(metrics["orders"]["values"]["count"], 1.0);
+        // Neither measured nor selected.
+        assert!(metrics.get("http_req_duration").is_none(), "{metrics}");
+    }
+
+    let (output, _) = run(&[], "");
+    let log = String::from_utf8_lossy(&output.stderr);
+    let failed = |name: &str| {
+        log.lines()
+            .any(|line| line.trim_start().starts_with(name) && line.ends_with('✗'))
+    };
+    assert!(failed("orders{region:west}"), "{log}");
+    assert!(failed("http_reqs"), "{log}");
+
+    let (output, export) = run(&["--no-thresholds"], handle_summary);
+    assert_eq!(output.status.code(), Some(PASS));
+    let summary: serde_json::Value = serde_json::from_slice(&export).unwrap();
+    assert!(summary["metrics"].get("http_reqs").is_none(), "{summary}");
+}

@@ -50,17 +50,17 @@ All three runs delivered every expected GET. The probe also measures concurrency
 | Upstream Go test files | 277 | `find ../k6 -name '*_test.go'` |
 | Upstream Go `Test*` functions | 1281 | `rg '^func Test' ../k6 -g '*_test.go'` |
 | Upstream Go benchmarks | 31 | `rg '^func Benchmark' ../k6 -g '*_test.go'` |
-| Rust test annotations | 536 | `rg '#\[(tokio::)?test\]' crates -g '*.rs'` |
+| Rust test annotations | 679 | `rg '#\[(tokio::)?test\]' crates -g '*.rs'` |
 | Rust conformance scenarios | 14 | `find crates/k6-conformance/scripts -mindepth 1 -maxdepth 1 -type d` |
 
 Rust test annotations by crate:
 
 | Crate | Tests |
 | --- | ---: |
-| `k6-js` | 238 |
-| `k6-core` | 216 |
-| `k6-conformance` | 43 |
-| `k6-cli` | 39 |
+| `k6-js` | 315 |
+| `k6-core` | 197 |
+| `k6-conformance` | 54 |
+| `k6-cli` | 113 |
 
 ## Scope: what we do NOT mirror
 
@@ -136,6 +136,15 @@ result is silently wrong" outranks module breadth.
 - `11_exec_constant_vus` — VU gauge held, rate-limited count band
 - `12_exec_ramping_vus` — staged VU ramp shape + count
 - `13_exec_ramping_arrival_rate` — staged arrival-rate integral (the OOM soak executor)
+- `14_concurrent_scenarios` — overlapping scenarios and `startTime`
+
+CI runs all of them against k6 v2.0.0, the version k6-rs implements, and v2.4.0. What can fail a run:
+
+- **Traffic.** The test server counts the requests by method and path. The count must match `[requests]` in `expectations.toml`, and the client must report the same methods and statuses. Requests without a successful response fail the run.
+- **Verdicts.** The exit code and the outcome of every threshold.
+- **Metrics.** Counters, sample counts, rates as numerator and denominator, and gauges. Of `vus` only the peak is compared, because k6 samples it once per second and k6-rs on every change.
+
+Durations and throughput depend on the machine. They are listed under `timing` in the `--report-json` file and never fail a run.
 
 Run the harness with:
 
@@ -145,6 +154,26 @@ cargo run -p k6-conformance -- run --upstream-bin ../k6/k6 --k6rs-bin target/deb
 
 Use `--filter <substr>` to run a subset. `K6_BIN` / `K6RS_BIN` if the binaries
 live elsewhere. Build the upstream oracle first: `cd ../k6 && go build -o k6 .`.
+
+Two more checks use the same binaries:
+
+```bash
+# The gate must report a k6-rs that loses requests, crashes or hangs
+python3 crates/k6-conformance/tests/negative_control.py --harness target/debug/k6-conformance
+# Workload defaults, execution identity, abort and unsupported options
+python3 crates/k6-conformance/tests/cli_regressions.py --bin target/debug/k6-rs
+```
+
+`KNOWN_GAPS` in `cli_regressions.py` lists the cases that k6-rs does not pass yet, with their issues and the exit code, iteration count and output that k6-rs shows instead. Any other failure of these cases is a new regression. Crashes and timeouts always fail. A fix must remove its entry, or the script fails.
+
+### Benchmarks
+
+```bash
+cargo build --release --locked -p k6-rs
+cargo run --release --locked -p k6-conformance -- bench --report-json bench.json
+```
+
+This times both binaries on the same 50,000 requests, in alternating pairs. Runs with lost or failed requests stay in the report but are excluded from the medians, and a workload without a valid pair is an error. Publish numbers only from a dedicated, otherwise idle host. The server runs on the same machine as the client.
 
 ## Bugs Found By The Harness
 
@@ -222,7 +251,7 @@ Ordered by the priority column above.
 6. Keep this file honest: re-run the count commands after large upstream syncs
    and after adding tests, and update the snapshot date.
 
-REST conformance against the pinned v2.0.0 binary (Python standard library only):
+REST conformance (Python standard library only). `expected_status()` holds what depends on the k6 version:
 
 ```bash
 cargo build --locked -p k6-rs

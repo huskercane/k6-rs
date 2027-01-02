@@ -29,7 +29,7 @@ pub fn diff(
     ] {
         if let Some(detail) = check_tolerance(field, av, bv, &tol.trend) {
             out.push(DiffFinding {
-                kind: FindingKind::Drift,
+                kind: FindingKind::Timing,
                 selector: selector.into(),
                 detail,
             });
@@ -40,7 +40,7 @@ pub fn diff(
     if let (Some(ap99), Some(bp99)) = (a.p99, b.p99) {
         if let Some(detail) = check_tolerance("p99", ap99, bp99, &tol.trend) {
             out.push(DiffFinding {
-                kind: FindingKind::Drift,
+                kind: FindingKind::Timing,
                 selector: selector.into(),
                 detail,
             });

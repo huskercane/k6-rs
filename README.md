@@ -291,7 +291,7 @@ Other settings include `tlsVersion`, `maxRedirects`, `userAgent`, `hosts`, `blac
 
 ### Other
 - `setup()` / `teardown()` lifecycle with data sharing
-- `handleSummary(data)` for custom summary output
+- `handleSummary(data)` for custom summary output. As in k6, each metric with thresholds has their outcomes: `data.metrics.http_reqs.thresholds["count>5"].ok`. That includes metrics without samples. `--summary-export` writes the same data
 - Custom metrics: `Trend`, `Counter`, `Rate`, `Gauge`
 - Thresholds on metrics and on tagged submetrics, such as `orders{region:west}`. Custom metrics do not carry the `scenario` and `group` tags yet ([#16](https://github.com/huskercane/k6-rs/issues/16))
 - `check()` and `group()`

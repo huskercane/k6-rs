@@ -5,9 +5,11 @@
 //! zero adapter-specific branches.
 
 pub mod adapters;
+pub mod bench;
 pub mod canonical;
 pub mod diff;
 pub mod expectations;
 pub mod fixtures;
 pub mod report;
 pub mod runner;
+pub mod traffic;

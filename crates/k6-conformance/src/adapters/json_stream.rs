@@ -33,6 +33,7 @@ pub fn read_event_stream(path: &Path) -> Result<CanonicalEventStream> {
         .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
     let mut metric_defs: BTreeMap<String, CanonicalMetricDef> = BTreeMap::new();
     let mut sample_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut requests: BTreeMap<String, u64> = BTreeMap::new();
 
     for (lineno, line) in raw.lines().enumerate() {
         let line = line.trim();
@@ -71,6 +72,12 @@ pub fn read_event_stream(path: &Path) -> Result<CanonicalEventStream> {
                 // envelope is the canonical base name (matches upstream's
                 // `sample.Metric.Name` and k6-rs's `SinkEvent.metric_name`).
                 *sample_counts.entry(ev.metric.clone()).or_insert(0) += 1;
+                if ev.metric == "http_reqs" {
+                    let data = ev.data.unwrap_or_default();
+                    let tag = |name| data.tags.get(name).map_or("?", String::as_str);
+                    let key = format!("{} {}", tag("method"), tag("status"));
+                    *requests.entry(key).or_insert(0) += data.value.unwrap_or(1.0) as u64;
+                }
             }
             _ => {
                 // Unknown event type — ignored. This keeps the adapter
@@ -84,6 +91,7 @@ pub fn read_event_stream(path: &Path) -> Result<CanonicalEventStream> {
     Ok(CanonicalEventStream {
         metric_defs,
         sample_counts,
+        requests,
     })
 }
 
@@ -150,12 +158,17 @@ struct WireEvent {
     data: Option<WireMetricData>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct WireMetricData {
     #[serde(rename = "type", default)]
     metric_type: String,
     #[serde(default)]
     contains: Option<String>,
+    // The fields below are those of a Point.
+    #[serde(default)]
+    value: Option<f64>,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -209,6 +222,7 @@ mod tests {
         assert_eq!(def.kind, CanonicalMetricKindTag::Counter);
         assert_eq!(def.contains, "default");
         assert_eq!(stream.sample_counts.get("http_reqs"), Some(&2));
+        assert_eq!(stream.requests.get("GET ?"), Some(&1));
     }
 
     /// Tolerate malformed lines (skip + log) without aborting — the

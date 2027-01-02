@@ -1022,22 +1022,22 @@ async fn run_test(
     // Use the shared execution window, including scheduled idle gaps but
     // excluding setup and teardown. Overlapping scenario durations are not summed.
     let total_duration = exec_duration;
-    let snapshot = metrics.registry.snapshot(total_duration.as_secs_f64());
+    let mut snapshot = metrics.registry.snapshot(total_duration.as_secs_f64());
 
     // Evaluate thresholds (unless --no-thresholds)
     let threshold_results = if !cli.no_thresholds && !test_config.thresholds.is_empty() {
-        Some(k6_core::thresholds::evaluate(
-            &test_config.thresholds,
-            &snapshot,
-        ))
+        let results = k6_core::thresholds::evaluate(&test_config.thresholds, &snapshot);
+        // The reports below must show every outcome, also where nothing was measured.
+        snapshot.add_empty_metrics(test_config.thresholds.keys(), &metric_kinds);
+        Some(results)
     } else {
         None
     };
 
     // Export summary as JSON if --summary-export is set
     if let Some(ref path) = cli.summary_export {
-        let summary_data =
-            k6_core::summary::build_summary_data(&snapshot, total_duration);
+        let summary_data = k6_core::summary::build_summary_data(&snapshot, total_duration)
+            .with_thresholds(threshold_results.as_ref());
         let json = serde_json::to_string_pretty(&summary_data)?;
         std::fs::write(path, &json).with_context(|| format!("writing summary export to {path}"))?;
         eprintln!("  summary exported to {path}");
@@ -1064,8 +1064,8 @@ async fn run_test(
                 BatchLimits::from(&test_config),
             )?;
             if summary_vu.has_handle_summary() {
-                let summary_data =
-                    k6_core::summary::build_summary_data(&snapshot, total_duration);
+                let summary_data = k6_core::summary::build_summary_data(&snapshot, total_duration)
+                    .with_thresholds(threshold_results.as_ref());
                 let data_json = serde_json::to_string(&summary_data)?;
                 match summary_vu.run_handle_summary(&data_json) {
                     Ok(outputs) => {

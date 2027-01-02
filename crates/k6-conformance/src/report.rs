@@ -4,6 +4,7 @@
 //! Result semantics (per CG-6 design):
 //!  - **PASS**: zero findings AND no drops on either side.
 //!  - **FAIL**: at least one parity finding AND no drops on either side.
+//!    Timing findings are listed apart and never fail a run.
 //!  - **UNRELIABLE**: drops on at least one side. UNRELIABLE dominates PASS
 //!    but does NOT hide parity findings — if both drops AND diffs exist,
 //!    the result is UNRELIABLE and the findings are still listed.
@@ -13,10 +14,13 @@
 //! per-script `status` + `reliability` block makes CI gates trivial:
 //!   `jq '.overall_status == "PASS"' report.json`
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
-use crate::canonical::{Reliability, SideReliability};
+use crate::canonical::{CanonicalRun, Reliability, SideReliability};
 use crate::diff::{DiffFinding, FindingKind};
+use crate::fixtures::http::ServerTotals;
 
 /// Three-class result. UNRELIABLE is a distinct state from PASS/FAIL
 /// because drops are an evidence problem (the run can't be trusted),
@@ -42,7 +46,7 @@ impl ScriptResult {
         // UNRELIABLE.
         if unreliable {
             ScriptResult::Unreliable
-        } else if findings.is_empty() {
+        } else if findings.iter().all(|f| f.kind == FindingKind::Timing) {
             ScriptResult::Pass
         } else {
             ScriptResult::Fail
@@ -58,10 +62,43 @@ impl ScriptResult {
     }
 }
 
+#[derive(Default)]
 pub struct ScriptReport {
     pub name: String,
     pub findings: Vec<DiffFinding>,
     pub reliability: Option<Reliability>,
+    /// What each engine did, by side.
+    pub sides: BTreeMap<&'static str, SideEvidence>,
+}
+
+/// The versions that were compared.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Binaries {
+    pub upstream: String,
+    pub k6rs: String,
+    pub k6rs_http_client: String,
+}
+
+/// The facts behind a verdict, so that a saved report can be checked later.
+#[derive(Debug, Clone, Serialize)]
+pub struct SideEvidence {
+    pub exit_code: i32,
+    pub server: ServerTotals,
+    /// By method and status.
+    pub client_requests: BTreeMap<String, u64>,
+    /// Whether each threshold passed.
+    pub thresholds: BTreeMap<String, BTreeMap<String, bool>>,
+}
+
+impl SideEvidence {
+    pub fn new(run: CanonicalRun, server: ServerTotals) -> Self {
+        Self {
+            exit_code: run.exit_code,
+            server,
+            client_requests: run.event_stream.map(|s| s.requests).unwrap_or_default(),
+            thresholds: run.thresholds,
+        }
+    }
 }
 
 impl ScriptReport {
@@ -91,12 +128,24 @@ pub fn print(reports: &[ScriptReport]) -> bool {
             }
         }
 
-        for f in &r.findings {
+        let (timing, findings) = split_timing(&r.findings);
+        for f in findings {
             let tag = finding_tag(f.kind);
             println!("    [{tag}] {}  {}", f.selector, f.detail);
         }
+        if !timing.is_empty() {
+            println!(
+                "    ({} timings out of tolerance, not gated; see --report-json)",
+                timing.len()
+            );
+        }
     }
     all_clean
+}
+
+/// Timing findings, and all others.
+fn split_timing(findings: &[DiffFinding]) -> (Vec<&DiffFinding>, Vec<&DiffFinding>) {
+    findings.iter().partition(|f| f.kind == FindingKind::Timing)
 }
 
 fn print_reliability_block(prefix: &str, rel: &Reliability) {
@@ -137,6 +186,11 @@ fn finding_tag(kind: FindingKind) -> &'static str {
         FindingKind::ExitCode => "exit",
         FindingKind::MissingMetric => "missing",
         FindingKind::Drift => "drift",
+        FindingKind::Timing => "timing",
+        FindingKind::Threshold => "threshold",
+        FindingKind::Requests => "requests",
+        FindingKind::FailedRequests => "failed-requests",
+        FindingKind::NoResults => "no-results",
         FindingKind::KindMismatch => "kind",
         FindingKind::MissingCheck => "check-missing",
         FindingKind::CheckCountMismatch => "check-counts",
@@ -156,6 +210,7 @@ fn finding_tag(kind: FindingKind) -> &'static str {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct JsonReport {
+    pub binaries: Binaries,
     pub overall_status: ScriptResult,
     pub scripts: Vec<JsonScriptReport>,
 }
@@ -166,6 +221,9 @@ pub struct JsonScriptReport {
     pub status: ScriptResult,
     pub reliability: Option<JsonReliabilityBlock>,
     pub findings: Vec<JsonFindingEntry>,
+    /// Durations and throughput out of tolerance. They do not affect `status`.
+    pub timing: Vec<JsonFindingEntry>,
+    pub sides: BTreeMap<&'static str, SideEvidence>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -200,27 +258,34 @@ pub struct JsonFindingEntry {
     pub detail: String,
 }
 
+impl From<&DiffFinding> for JsonFindingEntry {
+    fn from(f: &DiffFinding) -> Self {
+        Self {
+            kind: finding_tag(f.kind).to_string(),
+            selector: f.selector.clone(),
+            detail: f.detail.clone(),
+        }
+    }
+}
+
 /// Build the structured JSON report. `overall_status` collapses
 /// per-script statuses: UNRELIABLE dominates FAIL dominates PASS.
-pub fn build_json_report(reports: &[ScriptReport]) -> JsonReport {
+pub fn build_json_report(binaries: Binaries, reports: &[ScriptReport]) -> JsonReport {
     let scripts: Vec<JsonScriptReport> = reports
         .iter()
-        .map(|r| JsonScriptReport {
-            name: r.name.clone(),
-            status: r.result(),
-            reliability: r.reliability.as_ref().map(|rel| JsonReliabilityBlock {
-                upstream: (&rel.upstream).into(),
-                k6rs: (&rel.k6rs).into(),
-            }),
-            findings: r
-                .findings
-                .iter()
-                .map(|f| JsonFindingEntry {
-                    kind: finding_tag(f.kind).to_string(),
-                    selector: f.selector.clone(),
-                    detail: f.detail.clone(),
-                })
-                .collect(),
+        .map(|r| {
+            let (timing, findings) = split_timing(&r.findings);
+            JsonScriptReport {
+                name: r.name.clone(),
+                status: r.result(),
+                reliability: r.reliability.as_ref().map(|rel| JsonReliabilityBlock {
+                    upstream: (&rel.upstream).into(),
+                    k6rs: (&rel.k6rs).into(),
+                }),
+                findings: findings.into_iter().map(Into::into).collect(),
+                timing: timing.into_iter().map(Into::into).collect(),
+                sides: r.sides.clone(),
+            }
         })
         .collect();
 
@@ -230,6 +295,7 @@ pub fn build_json_report(reports: &[ScriptReport]) -> JsonReport {
         .fold(ScriptResult::Pass, dominate);
 
     JsonReport {
+        binaries,
         overall_status,
         scripts,
     }
@@ -320,11 +386,12 @@ mod tests {
             name: "07".into(),
             findings: findings.clone(),
             reliability: Some(rel_with_drops(3, 0)),
+            ..Default::default()
         };
         assert_eq!(report.result(), ScriptResult::Unreliable);
         // Findings remain present on the report (don't-hide-diffs invariant).
         assert_eq!(report.findings.len(), 1);
-        let json = build_json_report(&[report]);
+        let json = build_json_report(Binaries::default(), &[report]);
         assert_eq!(json.overall_status, ScriptResult::Unreliable);
         assert_eq!(json.scripts[0].findings.len(), 1);
     }
@@ -337,43 +404,49 @@ mod tests {
             name: "01".into(),
             findings: vec![],
             reliability: Some(rel_with_drops(0, 0)),
+            ..Default::default()
         };
         let fail = ScriptReport {
             name: "02".into(),
             findings: vec![mk_finding()],
             reliability: Some(rel_with_drops(0, 0)),
+            ..Default::default()
         };
         let unrel = ScriptReport {
             name: "07".into(),
             findings: vec![],
             reliability: Some(rel_with_drops(5, 0)),
+            ..Default::default()
         };
 
         assert_eq!(
-            build_json_report(&[pass]).overall_status,
+            build_json_report(Binaries::default(), &[pass]).overall_status,
             ScriptResult::Pass
         );
         let pass2 = ScriptReport {
             name: "01".into(),
             findings: vec![],
             reliability: None,
+            ..Default::default()
         };
         assert_eq!(
-            build_json_report(&[pass2, fail]).overall_status,
+            build_json_report(Binaries::default(), &[pass2, fail]).overall_status,
             ScriptResult::Fail
         );
         let pass3 = ScriptReport {
             name: "01".into(),
             findings: vec![],
             reliability: None,
+            ..Default::default()
         };
         let fail2 = ScriptReport {
             name: "02".into(),
             findings: vec![mk_finding()],
             reliability: Some(rel_with_drops(0, 0)),
+            ..Default::default()
         };
         assert_eq!(
-            build_json_report(&[pass3, fail2, unrel]).overall_status,
+            build_json_report(Binaries::default(), &[pass3, fail2, unrel]).overall_status,
             ScriptResult::Unreliable
         );
     }
@@ -387,8 +460,9 @@ mod tests {
             name: "07".into(),
             findings: vec![],
             reliability: Some(rel_with_drops(0, 7)),
+            ..Default::default()
         };
-        let json = build_json_report(&[r]);
+        let json = build_json_report(Binaries::default(), &[r]);
         assert_eq!(json.overall_status, ScriptResult::Unreliable);
         let block = json.scripts[0]
             .reliability
@@ -436,5 +510,25 @@ mod tests {
         };
         let r = ScriptResult::from_findings_and_reliability(&[], Some(&rel));
         assert_eq!(r, ScriptResult::Pass);
+    }
+
+    /// Timing depends on the machine: report it, but not among the findings, and do
+    /// not fail the run for it.
+    #[test]
+    fn timing_is_reported_separately_and_does_not_fail() {
+        let mut report = ScriptReport {
+            findings: vec![DiffFinding {
+                kind: FindingKind::Timing,
+                ..mk_finding()
+            }],
+            ..Default::default()
+        };
+        let json = build_json_report(Binaries::default(), std::slice::from_ref(&report));
+        assert_eq!(json.overall_status, ScriptResult::Pass);
+        assert_eq!(json.scripts[0].timing.len(), 1);
+        assert!(json.scripts[0].findings.is_empty());
+
+        report.findings.push(mk_finding());
+        assert_eq!(report.result(), ScriptResult::Fail);
     }
 }

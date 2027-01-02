@@ -485,6 +485,50 @@ pub struct TaggedSnapshot {
     pub trends: Vec<(SeriesId, TrendStats)>,
 }
 
+impl MetricsSnapshot {
+    /// Add the metrics that thresholds name but that have no samples, with zero values.
+    /// Like k6, this lists the parent of a submetric too. `kinds` has the type of each
+    /// metric; names it does not know are skipped.
+    ///
+    /// Only for reports, after the thresholds are evaluated: evaluation distinguishes a
+    /// metric without samples from one whose value is zero.
+    pub fn add_empty_metrics<'a>(
+        &mut self,
+        thresholds: impl IntoIterator<Item = &'a String>,
+        kinds: &HashMap<String, MetricKind>,
+    ) {
+        for selector in thresholds {
+            let parent = selector.split('{').next().unwrap_or(selector);
+            let Some(kind) = kinds.get(parent) else {
+                continue;
+            };
+            for name in [parent.to_owned(), MetricSelector::canonical_name(selector)] {
+                match kind {
+                    MetricKind::Counter => {
+                        insert_missing(&mut self.counters, (name, 0.0, 0.0), |m| &m.0)
+                    }
+                    MetricKind::Gauge => {
+                        insert_missing(&mut self.gauges, (name, 0.0, 0.0, 0.0), |m| &m.0)
+                    }
+                    MetricKind::Rate => {
+                        insert_missing(&mut self.rates, (name, 0.0, 0, 0), |m| &m.0)
+                    }
+                    MetricKind::Trend => {
+                        insert_missing(&mut self.trends, (name, TrendStats::default()), |m| &m.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Insert into a list sorted by name, unless it has an entry with that name.
+fn insert_missing<T>(metrics: &mut Vec<T>, metric: T, name: impl Fn(&T) -> &String) {
+    if let Err(index) = metrics.binary_search_by(|other| name(other).cmp(name(&metric))) {
+        metrics.insert(index, metric);
+    }
+}
+
 impl Aggregate for TrendMetric {
     type Sample = f64;
 

@@ -23,6 +23,15 @@ pub struct SummaryMetric {
     pub metric_type: String,
     pub contains: String,
     pub values: HashMap<String, f64>,
+    /// Outcome of each threshold on this metric by expression, as in the data that
+    /// k6 passes to handleSummary(). Absent if the metric has no thresholds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thresholds: Option<BTreeMap<String, SummaryThreshold>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SummaryThreshold {
+    pub ok: bool,
 }
 
 /// Group node in the `root_group` tree. CG-1 schema bump: mirrors upstream
@@ -116,6 +125,7 @@ pub fn build_summary_data(snapshot: &MetricsSnapshot, duration: Duration) -> Sum
                 metric_type: "counter".to_string(),
                 contains: "default".to_string(),
                 values,
+                thresholds: None,
             },
         );
     }
@@ -131,6 +141,7 @@ pub fn build_summary_data(snapshot: &MetricsSnapshot, duration: Duration) -> Sum
                 metric_type: "gauge".to_string(),
                 contains: "default".to_string(),
                 values,
+                thresholds: None,
             },
         );
     }
@@ -146,6 +157,7 @@ pub fn build_summary_data(snapshot: &MetricsSnapshot, duration: Duration) -> Sum
                 metric_type: "rate".to_string(),
                 contains: "default".to_string(),
                 values,
+                thresholds: None,
             },
         );
     }
@@ -173,6 +185,7 @@ pub fn build_summary_data(snapshot: &MetricsSnapshot, duration: Duration) -> Sum
                 metric_type: "trend".to_string(),
                 contains: contains.to_string(),
                 values,
+                thresholds: None,
             },
         );
     }
@@ -188,6 +201,22 @@ pub fn build_summary_data(snapshot: &MetricsSnapshot, duration: Duration) -> Sum
             is_std_out_tty: std::io::IsTerminal::is_terminal(&std::io::stdout()),
             test_run_duration_ms: duration.as_secs_f64() * 1000.0,
         },
+    }
+}
+
+impl SummaryData {
+    /// Add the threshold outcomes to the metrics they belong to.
+    pub fn with_thresholds(mut self, results: Option<&ThresholdResults>) -> Self {
+        for result in results.iter().flat_map(|r| &r.results) {
+            let name = MetricSelector::canonical_name(&result.metric);
+            if let Some(metric) = self.metrics.get_mut(&name) {
+                metric.thresholds.get_or_insert_default().insert(
+                    result.expression.clone(),
+                    SummaryThreshold { ok: result.passed },
+                );
+            }
+        }
+        self
     }
 }
 

@@ -1,8 +1,5 @@
 //! Canonical intermediate model. Both adapters target this shape.
 //!
-//! Spike scope: only `Counter` and `Trend` metric kinds are exercised. Gauge/Rate
-//! variants exist but are not diffed yet.
-
 use std::collections::BTreeMap;
 
 use k6_core::selector::MetricSelector;
@@ -17,7 +14,8 @@ pub struct CanonicalRun {
     /// Keyed by canonical selector string (e.g. `http_reqs` or
     /// `http_req_duration{status:200}`). The diff layer only reads this map.
     pub metrics: BTreeMap<String, CanonicalMetric>,
-    pub thresholds: Vec<CanonicalThreshold>,
+    /// Whether each threshold passed, by canonical metric selector and expression.
+    pub thresholds: BTreeMap<String, BTreeMap<String, bool>>,
     pub summary: CanonicalSummary,
     pub exit_code: i32,
     /// Per-check identity (CG-1). Key is the canonical check path
@@ -66,6 +64,9 @@ pub struct CanonicalEventStream {
     /// would make any per-sample identity diff fail at every boundary.
     /// First-cut diff strategy is metric-level counts only.
     pub sample_counts: BTreeMap<String, u64>,
+    /// Requests by method and status as the client tagged them (`GET 200`). A
+    /// request without a response has status 0.
+    pub requests: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -191,14 +192,6 @@ pub struct CanonicalTrend {
     pub p95: f64,
     /// `None` until CG-pre P0 (real percentiles) lands.
     pub p99: Option<f64>,
-}
-
-#[derive(Debug, Clone)]
-pub struct CanonicalThreshold {
-    pub metric: String,
-    pub expression: String,
-    pub passed: bool,
-    pub actual_value: f64,
 }
 
 /// Per-check identity row (CG-1). Identity in storage is `(group_path, name)`;

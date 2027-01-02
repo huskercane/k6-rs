@@ -259,7 +259,7 @@ pub fn register(
     }
 
     // Register the JS shim with gRPC status codes and Client constructor
-    ctx.eval::<(), _>(include_str!("grpc_shim.js"))?;
+    crate::builtin::eval::<()>(&ctx, "k6/grpc", include_str!("grpc_shim.js"))?;
 
     Ok(())
 }
@@ -359,7 +359,7 @@ pub(crate) fn register_yielding_grpc(
         )?;
     }
 
-    ctx.eval::<(), _>(include_str!("grpc_shim.js"))?;
+    crate::builtin::eval::<()>(&ctx, "k6/grpc", include_str!("grpc_shim.js"))?;
     Ok(())
 }
 

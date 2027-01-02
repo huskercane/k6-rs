@@ -81,7 +81,9 @@ pub fn register(ctx: &Ctx<'_>) -> Result<()> {
     )?;
 
     // JS API wrappers matching k6/crypto
-    ctx.eval::<(), _>(
+    crate::builtin::eval::<()>(
+        &ctx,
+        "k6/crypto",
         r#"
         var crypto = {
             md4: function(input, outputEncoding) {

@@ -410,7 +410,9 @@ impl QuickJsVu {
             )?,
         )?;
 
-        ctx.eval::<(), _>(
+        crate::builtin::eval::<()>(
+            &ctx,
+            "k6/vu",
             r#"
             globalThis.open = function(path, mode) {
                 if (!__open_init_only) {
@@ -426,7 +428,9 @@ impl QuickJsVu {
     // pub(crate): reused by the coroutine VU (crate::coroutine_vu) so the seeded
     // PRNG / fail() have ONE source of truth — no second impl to drift.
     pub(crate) fn register_fail(ctx: &rquickjs::Ctx<'_>) -> Result<()> {
-        ctx.eval::<(), _>(
+        crate::builtin::eval::<()>(
+            &ctx,
+            "k6/vu",
             r#"
             globalThis.fail = function(msg) {
                 throw new Error('fail: ' + (msg || 'test aborted'));
@@ -439,7 +443,9 @@ impl QuickJsVu {
     pub(crate) fn register_random_seed(ctx: &rquickjs::Ctx<'_>) -> Result<()> {
         // randomSeed() replaces Math.random with a seeded PRNG (xorshift32)
         // for reproducible test runs, matching k6 behavior.
-        ctx.eval::<(), _>(
+        crate::builtin::eval::<()>(
+            &ctx,
+            "k6/vu",
             r#"
             globalThis.randomSeed = function(seed) {
                 var state = seed | 0;

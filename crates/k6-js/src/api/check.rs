@@ -21,7 +21,9 @@ pub fn register(ctx: &Ctx<'_>) -> Result<()> {
 /// summary group tree mostly flat under root, but the path is real from day
 /// one so CG-2's tree assembly is a pure summary-time concern.
 pub fn register_with_metrics(ctx: &Ctx<'_>, metrics: Option<BuiltinMetrics>) -> Result<()> {
-    ctx.eval::<(), _>(
+    crate::builtin::eval::<()>(
+        &ctx,
+        "k6/check",
         r#"
         if (typeof globalThis.__current_group_path !== 'string') {
             globalThis.__current_group_path = '';
@@ -105,7 +107,9 @@ pub fn register_group_with_metrics(ctx: &Ctx<'_>, metrics: Option<BuiltinMetrics
         })?,
     )?;
 
-    ctx.eval::<(), _>(
+    crate::builtin::eval::<()>(
+        &ctx,
+        "k6/check",
         r#"
         if (typeof globalThis.__current_group_path !== 'string') {
             globalThis.__current_group_path = '';

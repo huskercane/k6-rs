@@ -14,7 +14,9 @@ use rquickjs::Ctx;
 /// - __EXEC_SCENARIO_ITERATION_IN_TEST
 /// - __EXEC_TEST_ABORT (function to set abort flag)
 pub fn register(ctx: &Ctx<'_>) -> Result<()> {
-    ctx.eval::<(), _>(
+    crate::builtin::eval::<()>(
+        &ctx,
+        "k6/execution",
         r#"
         var execution = {
             scenario: {

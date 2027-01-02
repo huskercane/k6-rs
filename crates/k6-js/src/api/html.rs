@@ -130,7 +130,9 @@ pub fn register(ctx: &Ctx<'_>) -> Result<()> {
     )?;
 
     // JS Selection API
-    ctx.eval::<(), _>(
+    crate::builtin::eval::<()>(
+        &ctx,
+        "k6/html",
         r#"
         function Selection(elements, sourceHtml) {
             this._elements = elements || [];

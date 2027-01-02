@@ -130,8 +130,17 @@ pub fn register(ctx: &Ctx<'_>) -> Result<()> {
     )?;
 
     // JS Selection API
-    ctx.eval::<(), _>(
-        r#"
+    crate::builtin::LazyApi {
+        globals: &["parseHTML", "Selection"],
+        scripts: &[("k6/html", HTML_JS)],
+    }
+    .register(ctx)?;
+
+    Ok(())
+}
+
+const HTML_JS: &str = r#"
+        (function() {
         function Selection(elements, sourceHtml) {
             this._elements = elements || [];
             this._sourceHtml = sourceHtml || '';
@@ -290,11 +299,8 @@ pub fn register(ctx: &Ctx<'_>) -> Result<()> {
 
         globalThis.parseHTML = parseHTML;
         globalThis.Selection = Selection;
-    "#,
-    )?;
-
-    Ok(())
-}
+        })();
+    "#;
 
 #[cfg(test)]
 mod tests {

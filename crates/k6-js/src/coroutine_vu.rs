@@ -1262,6 +1262,42 @@ mod tests {
         );
     }
 
+    /// `headers` and `timings` are built when first read, which scripts must not notice.
+    #[test]
+    fn response_behaves_like_a_plain_object() {
+        let keys = "status,body,headers,url,timings,error,error_code,json,html,cookies";
+        let cases = [
+            ("Object.keys(r).join()", keys),
+            ("{ const k = []; for (const n in r) k.push(n); k.join() }", keys),
+            ("Object.keys({ ...r }).join()", keys),
+            ("Object.keys(r.timings).join()", "blocked,connecting,tls_handshaking,sending,waiting,receiving,duration"),
+            ("Object.keys(JSON.parse(JSON.stringify(r)).timings).length", "7"),
+            ("JSON.stringify(JSON.parse(JSON.stringify(r)).headers) === JSON.stringify(r.headers)", "true"),
+            ("typeof { ...r }.timings.duration", "number"),
+            ("r.headers === r.headers && r.timings === r.timings", "true"),
+            ("r.timings.mine = 5; r.timings.mine", "5"),
+            ("r.headers = 'mine'; r.headers + Object.keys(r).length", "mine10"),
+            ("delete r.timings; r.timings + ':' + ('timings' in r)", "undefined:false"),
+            ("Object.freeze(r); typeof r.timings.duration + typeof r.headers", "numberobject"),
+            ("Object.freeze(r); r.timings === r.timings && r.headers === r.headers", "true"),
+            ("Object.freeze(r); r.timings.mine = 5; r.timings.mine", "5"),
+            ("Object.freeze(r); Object.create(r).headers === r.headers", "true"),
+            ("const d = Object.create(r); d.headers = 1; d.headers + typeof d.timings.duration + typeof r.headers", "1numberobject"),
+            ("Object.getPrototypeOf(r) === Object.prototype && r.constructor === Object", "true"),
+            ("Object.prototype.toString.call(r)", "[object Object]"),
+        ];
+        for (code, expected) in cases {
+            let script = format!(
+                "export default function () {{ const r = http.get('http://x/'); return String(eval({code:?})); }}"
+            );
+            assert_eq!(
+                run_script(&script, 1),
+                Some(IterationOutcome::Completed { value: expected.into() }),
+                "{code}"
+            );
+        }
+    }
+
     /// #14 fat-frame coupling: deep JS recursion where EACH frame also does
     /// native-heavy work (`crypto.sha256` — a real host fn with its own Rust
     /// frame), so a fat native frame sits beneath every JS frame. QuickJS's 256KB

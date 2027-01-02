@@ -383,7 +383,15 @@ pub fn register(ctx: &Ctx<'_>) -> Result<()> {
         )?,
     )?;
 
-    ctx.eval::<(), _>(include_str!("webcrypto_shim.js"))?;
+    // Replaces what `crypto::register` defined, so both load together.
+    crate::builtin::LazyApi {
+        globals: &["crypto"],
+        scripts: &[
+            super::crypto::CRYPTO_SCRIPT,
+            ("k6/webcrypto", include_str!("webcrypto_shim.js")),
+        ],
+    }
+    .register(ctx)?;
 
     Ok(())
 }

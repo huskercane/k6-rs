@@ -46,7 +46,7 @@ pub fn register(ctx: &Ctx<'_>) -> Result<()> {
         })?,
     )?;
 
-    ctx.eval::<(), _>(include_str!("fs_shim.js"))?;
+    crate::builtin::eval::<()>(ctx, "k6/fs", include_str!("fs_shim.js"))?;
 
     Ok(())
 }
